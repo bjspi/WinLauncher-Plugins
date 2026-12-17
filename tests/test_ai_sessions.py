@@ -32,8 +32,7 @@ application = importlib.import_module(package_name + ".application")
 domain = importlib.import_module(package_name + ".domain")
 exclusions = importlib.import_module(package_name + ".exclusions")
 terminal = importlib.import_module(package_name + ".terminal")
-claude = importlib.import_module(package_name + ".readers.claude")
-codex = importlib.import_module(package_name + ".readers.codex")
+cache = importlib.import_module(package_name + ".readers.cache")
 copilot = importlib.import_module(package_name + ".readers.copilot")
 records = importlib.import_module(package_name + ".readers.records")
 SESSION_ID = "01a18779-4b8b-7f50-9473-de3ca09ee959"
@@ -48,6 +47,7 @@ def write_records(path: Path, records: list[object]) -> None:
 
 class SessionTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        self.plugin = type(PLUGIN)()
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -80,11 +80,6 @@ class SessionTestCase(unittest.TestCase):
         )
         return path
 
-    def claude_sessions(self) -> list[domain.Session]:
-        return list(
-            claude.claude_sessions(self.root / "claude", self.context.cancel, self.context.log)
-        )
-
 
 class DiscoveryTest(SessionTestCase):
     def test_implementation_loads_in_isolation_without_changing_import_paths(self) -> None:
@@ -98,7 +93,7 @@ class DiscoveryTest(SessionTestCase):
 
     def test_routes_icons_manifest_and_host_search(self) -> None:
         self.assertEqual(FOUND.problems, [])
-        self.assertEqual(FOUND.sources[PLUGIN.id].version, "1.2.0")
+        self.assertEqual(FOUND.sources[PLUGIN.id].version, "1.2.1")
         self.assertEqual({route.id for route in PLUGIN.routes}, {p.value for p in domain.Provider})
         icons = {
             application.session_item(
@@ -152,12 +147,12 @@ class ActivityChipTest(SessionTestCase):
 class ReadersTest(SessionTestCase):
     def test_missing_installations_and_corrupt_provider_do_not_stop_others(self) -> None:
         with patch.object(terminal.shutil, "which", return_value=None) as lookup:
-            self.assertEqual(list(PLUGIN.refresh(self.context)), [])
+            self.assertEqual(list(self.plugin.refresh(self.context)), [])
             self.claude_transcript()
             broken = self.root / "codex" / "state_5.sqlite"
             broken.parent.mkdir()
             broken.write_bytes(b"broken database")
-            items = list(PLUGIN.refresh(self.context))
+            items = list(self.plugin.refresh(self.context))
         self.assertEqual([item.key for item in items], [f"claude:{SESSION_ID}"])
         lookup.assert_not_called()
 
@@ -169,7 +164,7 @@ class ReadersTest(SessionTestCase):
         write_records(nested, [{"type": "user", "cwd": str(self.root)}])
         sidechain = path.with_name(f"{OTHER_ID}.jsonl")
         write_records(sidechain, [{"type": "user", "cwd": str(self.root), "isSidechain": True}])
-        found = self.claude_sessions()
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual(len(found), 1)
         self.assertEqual((found[0].id, found[0].title), (SESSION_ID, "My launcher session"))
 
@@ -182,7 +177,7 @@ class ReadersTest(SessionTestCase):
             stream.write(
                 json.dumps({"type": "custom-title", "customTitle": "Renamed recently"}) + "\n"
             )
-        self.assertEqual(self.claude_sessions()[0].title, "Renamed recently")
+        self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "Renamed recently")
 
     def test_claude_title_skips_injected_context_and_slash_commands(self) -> None:
         path = self.root / "claude" / "projects" / "project" / f"{SESSION_ID}.jsonl"
@@ -199,7 +194,7 @@ class ReadersTest(SessionTestCase):
                 {"type": "user", "message": {"content": "The real question"}},
             ],
         )
-        self.assertEqual(self.claude_sessions()[0].title, "The real question")
+        self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "The real question")
 
     def test_claude_ignores_non_interactive_runs_and_transcripts_without_messages(self) -> None:
         folder = self.root / "claude" / "projects" / "project"
@@ -217,7 +212,7 @@ class ReadersTest(SessionTestCase):
         write_records(
             folder / f"{OTHER_ID}.jsonl", [{"type": "permission-mode", "cwd": str(self.root)}]
         )
-        self.assertEqual(self.claude_sessions(), [])
+        self.assertEqual(self.plugin.current_sessions(self.context), [])
 
     def test_long_path_prefix_never_reaches_the_project_folder(self) -> None:
         self.assertEqual(records.plain_path("\\\\?\\D:\\Project"), "D:\\Project")
@@ -233,7 +228,7 @@ class ReadersTest(SessionTestCase):
                 }
             ],
         )
-        found = list(codex.codex_sessions(home, self.context.cancel, self.context.log))
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual(found[0].cwd, "D:\\Project")
 
     def test_codex_database_ignores_archived_and_internal_threads(self) -> None:
@@ -256,13 +251,13 @@ class ReadersTest(SessionTestCase):
                     "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (SESSION_ID, title, str(self.root), 123, source, str(rollout), archived),
                 )
-        found = list(codex.codex_sessions(home, self.context.cancel, self.context.log))
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual([session.title for session in found], ["My Codex session"])
         self.assertEqual(found[0].updated, 123)
         with closing(sqlite3.connect(home / "state_5.sqlite")) as database, database:
             database.execute("ALTER TABLE threads ADD COLUMN name TEXT")
             database.execute("UPDATE threads SET name = 'Chosen Codex name'")
-        found = list(codex.codex_sessions(home, self.context.cancel, self.context.log))
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual([session.title for session in found], ["Chosen Codex name"])
 
     def test_codex_rollout_fallback_and_last_index_title_wins(self) -> None:
@@ -285,7 +280,7 @@ class ReadersTest(SessionTestCase):
             ],
         )
         (home / "state_8.sqlite").write_bytes(b"not a database")
-        found = list(codex.codex_sessions(home, self.context.cancel, self.context.log))
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual([session.title for session in found], ["Current name"])
 
     def test_copilot_uses_summary_and_falls_back_to_first_prompt(self) -> None:
@@ -300,7 +295,7 @@ class ReadersTest(SessionTestCase):
                 {"type": "user.message", "data": {"content": "First prompt"}},
             ],
         )
-        found = list(copilot.copilot_sessions(home, self.context.cancel, self.context.log))
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual(found[0].title, "First prompt")
         with closing(sqlite3.connect(home / "session-store.db")) as database, database:
             database.execute("CREATE TABLE sessions (id TEXT, summary TEXT)")
@@ -308,7 +303,7 @@ class ReadersTest(SessionTestCase):
             database.execute(
                 "INSERT INTO sessions VALUES (?, ?)", (OTHER_ID, "No local transcript")
             )
-        found = list(copilot.copilot_sessions(home, self.context.cancel, self.context.log))
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual([session.title for session in found], ["Saved summary"])
         workspace = home / "session-state" / SESSION_ID / "workspace.yaml"
         workspace.write_text(
@@ -318,7 +313,7 @@ class ReadersTest(SessionTestCase):
             + "\n",
             encoding="utf-8",
         )
-        found = list(copilot.copilot_sessions(home, self.context.cancel, self.context.log))
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual(found[0].title, "My chosen name\nSecond line")
         self.assertEqual(found[0].cwd, str(self.root / "renamed project"))
 
@@ -334,16 +329,246 @@ class ReadersTest(SessionTestCase):
         )
         workspace = folder / "workspace.yaml"
         workspace.write_text("name: [\n", encoding="utf-8")
-        found = list(copilot.copilot_sessions(home, self.context.cancel, self.context.log))
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual(found[0].title, "Fallback title")
         workspace.write_text("name: 'Custom name'\n", encoding="utf-8")
         with patch.object(copilot, "yaml", None):
-            found = list(copilot.copilot_sessions(home, self.context.cancel, self.context.log))
+            found = self.plugin.current_sessions(self.context)
         self.assertEqual(found[0].title, "Fallback title")
 
     def test_cancelled_refresh_returns_without_reading_sessions(self) -> None:
         self.context.cancel.set()
-        self.assertEqual(list(PLUGIN.refresh(self.context)), [])
+        self.assertEqual(list(self.plugin.refresh(self.context)), [])
+
+
+class MetadataCacheTest(SessionTestCase):
+    def test_disabled_provider_is_forgotten(self) -> None:
+        path = self.claude_transcript()
+        self.plugin.current_sessions(self.context)
+        disabled = replace(self.context, options={**self.context.options, "claude": False})
+        self.assertEqual(self.plugin.current_sessions(disabled), [])
+        with patch.object(records, "_samples", wraps=records._samples) as samples:
+            self.plugin.current_sessions(self.context)
+            samples.assert_called_once_with(path)
+
+    def test_cancelled_codex_title_index_does_not_keep_partial_names(self) -> None:
+        home = self.root / "codex"
+        write_records(
+            home / "sessions" / "rollout.jsonl",
+            [{"type": "session_meta", "payload": {"id": SESSION_ID, "cwd": "here"}}],
+        )
+        self.plugin.current_sessions(self.context)
+        write_records(
+            home / "session_index.jsonl",
+            [
+                {"id": SESSION_ID, "thread_name": "First"},
+                {"id": SESSION_ID, "thread_name": "Latest"},
+            ],
+        )
+        parse = json.loads
+
+        def cancel_after_first_line(line: str) -> object:
+            self.context.cancel.set()
+            return parse(line)
+
+        with patch.object(json, "loads", side_effect=cancel_after_first_line):
+            self.assertEqual(list(self.plugin.refresh(self.context)), [])
+        self.context.cancel.clear()
+        self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "Latest")
+
+    def test_locked_codex_database_does_not_trigger_a_cold_rollout_scan(self) -> None:
+        self.claude_transcript()
+        home = self.root / "codex"
+        write_records(home / "sessions" / "rollout.jsonl", [{"type": "session_meta"}])
+        with closing(sqlite3.connect(home / "state_5.sqlite")) as db:
+            db.execute("BEGIN EXCLUSIVE")
+            with (
+                patch.object(records, "SQLITE_TIMEOUT_SECONDS", 0),
+                patch.object(records, "_samples", wraps=records._samples) as samples,
+                self.assertLogs(self.context.log, level="WARNING"),
+            ):
+                self.assertEqual(len(self.plugin.current_sessions(self.context)), 1)
+                samples.assert_called_once()
+
+    def test_limit_is_per_provider_and_codex_names_follow_selected_rollouts(self) -> None:
+        self.claude_transcript()
+        home = self.root / "codex"
+        first = home / "sessions" / "first.jsonl"
+        second = home / "sessions" / "second.jsonl"
+        for path, session_id in [(first, SESSION_ID), (second, OTHER_ID)]:
+            write_records(
+                path, [{"type": "session_meta", "payload": {"id": session_id, "cwd": "here"}}]
+            )
+        write_records(
+            home / "session_index.jsonl",
+            [
+                {"id": SESSION_ID, "thread_name": "First"},
+                {"id": OTHER_ID, "thread_name": "Second"},
+            ],
+        )
+        os.utime(first, (100, 100))
+        os.utime(second, (200, 200))
+        with patch.object(cache, "MAX_TRANSCRIPTS", 1):
+            titles = {session.title for session in self.plugin.current_sessions(self.context)}
+            self.assertEqual(titles, {"My launcher session", "Second"})
+            os.utime(first, (300, 300))
+            titles = {session.title for session in self.plugin.current_sessions(self.context)}
+            self.assertEqual(titles, {"My launcher session", "First"})
+
+    def test_file_changed_during_extraction_is_retried(self) -> None:
+        transcript = self.claude_transcript()
+        read = records._samples
+
+        def append_title(path: Path) -> tuple[bytes, ...]:
+            chunks = read(path)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write('{"type":"custom-title","customTitle":"After read"}\n')
+            return chunks
+
+        with patch.object(records, "_samples", side_effect=append_title):
+            self.plugin.current_sessions(self.context)
+        with patch.object(records, "_samples", wraps=read) as samples:
+            self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "After read")
+            samples.assert_called_once_with(transcript)
+
+    def test_old_transcripts_are_only_sampled_when_they_reenter_the_recent_set(self) -> None:
+        older = self.claude_transcript()
+        newer = self.claude_transcript(OTHER_ID)
+        os.utime(older, (100, 100))
+        os.utime(newer, (200, 200))
+        with (
+            patch.object(cache, "MAX_TRANSCRIPTS", 1),
+            patch.object(records, "_samples", wraps=records._samples) as samples,
+        ):
+            self.assertEqual(self.plugin.current_sessions(self.context)[0].id, OTHER_ID)
+            samples.assert_called_once_with(newer)
+            samples.reset_mock()
+            self.assertEqual(len(self.plugin.current_sessions(self.context)), 1)
+            samples.assert_not_called()
+            os.utime(older, (300, 300))
+            self.assertEqual(self.plugin.current_sessions(self.context)[0].id, SESSION_ID)
+            samples.assert_called_once_with(older)
+
+    def test_only_new_or_changed_transcripts_are_sampled_even_for_hidden_sessions(self) -> None:
+        path = self.claude_transcript()
+        skipped = path.with_name(f"{OTHER_ID}.jsonl")
+        write_records(skipped, [{"isSidechain": True}])
+        hidden = replace(self.context, options={**self.context.options, "excluded_names": "*"})
+        self.assertEqual(list(self.plugin.refresh(hidden)), [])
+
+        with patch.object(records, "_samples", wraps=records._samples) as samples:
+            self.assertEqual(len(list(self.plugin.refresh(self.context))), 1)
+            samples.assert_not_called()
+            modified = path.stat().st_mtime_ns
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write('{"type":"custom-title","customTitle":"Edited"}\n')
+            os.utime(path, ns=(modified, modified))
+            self.assertEqual(list(self.plugin.refresh(self.context))[0].name, "Edited")
+            samples.assert_called_once_with(path)
+
+            samples.reset_mock()
+            path.write_bytes(path.read_bytes().replace(b"Edited", b"Newest"))
+            later = modified + 1_000_000  # A millisecond, with the size unchanged.
+            os.utime(path, ns=(later, later))
+            self.assertEqual(list(self.plugin.refresh(self.context))[0].name, "Newest")
+            samples.assert_called_once_with(path)
+
+            samples.reset_mock()
+            self.claude_transcript(OTHER_ID)
+            self.assertEqual(len(list(self.plugin.refresh(self.context))), 2)
+            samples.assert_called_once_with(skipped)
+
+    def test_copilot_workspace_and_live_summaries_change_without_resampling_events(self) -> None:
+        home = self.root / "copilot"
+        folder = home / "session-state" / SESSION_ID
+        events = folder / "events.jsonl"
+        write_records(
+            events,
+            [
+                {"type": "session.start", "data": {"context": {"cwd": "original"}}},
+                {"type": "user.message", "data": {"content": "Prompt"}},
+            ],
+        )
+        workspace = folder / "workspace.yaml"
+        workspace.write_text("cwd: moved\nname: Workspace\n", encoding="utf-8")
+        with closing(sqlite3.connect(home / "session-store.db")) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE sessions (id TEXT, summary TEXT)")
+            db.execute("INSERT INTO sessions VALUES (?, ?)", (SESSION_ID, "Saved"))
+            db.commit()
+            original = self.plugin.current_sessions(self.context)[0]
+            self.assertEqual((original.title, original.cwd), ("Saved", "moved"))
+            with (
+                patch.object(records, "_samples", wraps=records._samples) as samples,
+                patch.object(copilot.yaml, "safe_load", wraps=copilot.yaml.safe_load) as yaml,
+            ):
+                db.execute("UPDATE sessions SET summary = 'New summary'")
+                db.commit()
+                self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "New summary")
+                yaml.assert_not_called()
+                workspace.write_text("name: Chosen\nuser_named: true\ncwd: new\n", encoding="utf-8")
+                renamed = self.plugin.current_sessions(self.context)[0]
+                self.assertEqual((renamed.title, renamed.cwd), ("Chosen", "new"))
+                self.assertEqual(renamed.updated, original.updated)
+                workspace.unlink()
+                db.execute("DELETE FROM sessions")
+                db.commit()
+                fallback = self.plugin.current_sessions(self.context)[0]
+                self.assertEqual((fallback.title, fallback.cwd), ("Prompt", "original"))
+                yaml.assert_called_once()
+                samples.assert_not_called()
+
+                with events.open("a", encoding="utf-8") as stream:
+                    stream.write('{"type":"assistant.message","timestamp":123,"data":{}}\n')
+                self.assertEqual(self.plugin.current_sessions(self.context)[0].updated, 123)
+                samples.assert_called_once_with(events)
+
+    def test_codex_title_index_is_cached_independently_of_rollouts(self) -> None:
+        home = self.root / "codex"
+        path = home / "sessions" / "rollout.jsonl"
+        index = home / "session_index.jsonl"
+        write_records(
+            path, [{"type": "session_meta", "payload": {"id": SESSION_ID, "cwd": "here"}}]
+        )
+        write_records(index, [{"id": SESSION_ID, "thread_name": "First"}])
+        self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "First")
+        with patch.object(records, "_samples", wraps=records._samples) as samples:
+            with patch.object(json, "loads", wraps=json.loads) as loads:
+                self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "First")
+                loads.assert_not_called()
+            write_records(index, [{"id": SESSION_ID, "thread_name": "Renamed"}])
+            self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "Renamed")
+            index.unlink()
+            self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "")
+            samples.assert_not_called()
+
+    def test_deleted_files_are_forgotten_and_transient_errors_are_retried(self) -> None:
+        path = self.claude_transcript()
+        modified = path.stat().st_mtime_ns
+        self.assertEqual(len(self.plugin.current_sessions(self.context)), 1)
+        path.unlink()
+        self.assertEqual(self.plugin.current_sessions(self.context), [])
+        self.claude_transcript()
+        os.utime(path, ns=(modified, modified))
+        with patch.object(records, "_samples", side_effect=PermissionError):
+            self.assertEqual(self.plugin.current_sessions(self.context), [])
+        self.assertEqual(len(self.plugin.current_sessions(self.context)), 1)
+
+    def test_cancelled_scan_preserves_previous_metadata(self) -> None:
+        self.claude_transcript()
+        self.assertEqual(len(self.plugin.current_sessions(self.context)), 1)
+        added = self.claude_transcript(OTHER_ID)
+
+        def cancel_scan(path: Path) -> tuple[bytes, ...]:
+            self.context.cancel.set()
+            return ()
+
+        with patch.object(records, "_samples", side_effect=cancel_scan):
+            self.assertEqual(list(self.plugin.refresh(self.context)), [])
+        self.context.cancel.clear()
+        with patch.object(records, "_samples", wraps=records._samples) as samples:
+            self.assertEqual(len(self.plugin.current_sessions(self.context)), 2)
+            samples.assert_called_once_with(added)
 
 
 class ActivityFilterTest(SessionTestCase):
@@ -372,15 +597,15 @@ class ActivityFilterTest(SessionTestCase):
             )
         with patch.object(application.time, "time", return_value=now):
             self.assertEqual(
-                [item.key for item in PLUGIN.refresh(self.context)], [f"claude:{SESSION_ID}"]
+                [item.key for item in self.plugin.refresh(self.context)], [f"claude:{SESSION_ID}"]
             )
             recent = PluginContext(self.root, {**self.context.options, "max_age_days": 7})
-            self.assertEqual(list(PLUGIN.refresh(recent)), [])
+            self.assertEqual(list(self.plugin.refresh(recent)), [])
             all_ages = PluginContext(self.root, {**self.context.options, "max_age_days": 0})
-            self.assertEqual(len(list(PLUGIN.refresh(all_ages))), 2)
+            self.assertEqual(len(list(self.plugin.refresh(all_ages))), 2)
             limited = PluginContext(self.root, {**all_ages.options, "limit": 1})
             self.assertEqual(
-                [item.key for item in PLUGIN.refresh(limited)], [f"claude:{SESSION_ID}"]
+                [item.key for item in self.plugin.refresh(limited)], [f"claude:{SESSION_ID}"]
             )
 
     def test_copilot_uses_last_message_instead_of_later_shutdown(self) -> None:
@@ -402,7 +627,7 @@ class ActivityFilterTest(SessionTestCase):
                 {"type": "session.shutdown", "timestamp": "2026-11-04T12:00:00Z", "data": {}},
             ],
         )
-        found = list(copilot.copilot_sessions(home, self.context.cancel, self.context.log))
+        found = self.plugin.current_sessions(self.context)
         self.assertEqual(found[0].updated, records.timestamp("2026-10-02T12:00:00Z"))
 
 
@@ -414,13 +639,13 @@ class ExclusionTest(SessionTestCase):
         context = PluginContext(
             self.root, self.context.options, ask=lambda *args, **kwargs: next(answers)
         )
-        self.assertIn("excluded", application.exclude_session(context))
-        self.assertEqual(list(PLUGIN.refresh(self.context)), [])
+        self.assertIn("excluded", self.plugin.exclude_session(context))
+        self.assertEqual(list(self.plugin.refresh(self.context)), [])
         self.assertEqual(transcript.read_bytes(), original)
         self.assertIn(f"claude:{SESSION_ID}", exclusions.read_exclusions(self.root))
         answers = iter(["launcher", "1"])
         self.assertIn("restored", application.restore_session(context))
-        self.assertEqual(len(list(PLUGIN.refresh(self.context))), 1)
+        self.assertEqual(len(list(self.plugin.refresh(self.context))), 1)
         self.assertEqual(transcript.read_bytes(), original)
 
     def test_cancelling_selection_does_not_exclude_anything(self) -> None:
@@ -429,20 +654,20 @@ class ExclusionTest(SessionTestCase):
         context = PluginContext(
             self.root, self.context.options, ask=lambda *args, **kwargs: next(answers)
         )
-        self.assertIsNone(application.exclude_session(context))
+        self.assertIsNone(self.plugin.exclude_session(context))
         self.assertEqual(exclusions.read_exclusions(self.root), {})
 
     def test_damaged_exclusions_fail_instead_of_resurfacing_sessions(self) -> None:
         (self.root / exclusions.EXCLUSIONS_FILE).write_text("{", encoding="utf-8")
         with self.assertRaisesRegex(PluginError, "excluded sessions"):
-            PLUGIN.refresh(self.context)
+            self.plugin.refresh(self.context)
 
     def test_hidden_cached_item_cannot_be_opened(self) -> None:
         key = f"claude:{SESSION_ID}"
         exclusions.write_exclusions(self.root, {key: "Hidden"})
         with patch.object(application, "resume_session") as resume:
             with self.assertRaisesRegex(PluginError, "excluded"):
-                PLUGIN.open(PluginItem(key, "Hidden"), self.context)
+                self.plugin.open(PluginItem(key, "Hidden"), self.context)
         resume.assert_not_called()
 
     def test_name_patterns_hide_matching_sessions_ignoring_case(self) -> None:
@@ -459,7 +684,7 @@ class ExclusionTest(SessionTestCase):
         ]:
             with self.subTest(patterns=patterns):
                 options = {**self.context.options, "excluded_names": patterns}
-                items = list(PLUGIN.refresh(PluginContext(self.root, options)))
+                items = list(self.plugin.refresh(PluginContext(self.root, options)))
                 self.assertEqual(len(items), visible)
 
     def exclude(self, item: PluginItem, ticked: set[str] | None) -> tuple[bool, list]:
@@ -471,11 +696,11 @@ class ExclusionTest(SessionTestCase):
             return None if ticked is None else frozenset(ticked)
 
         context = PluginContext(self.root, self.context.options, choose=choose)
-        return PLUGIN.exclude(item, context), shown
+        return self.plugin.exclude(item, context), shown
 
     def test_exclude_offers_the_session_and_its_project_folders(self) -> None:
         self.claude_transcript()
-        (item,) = PLUGIN.refresh(self.context)
+        (item,) = self.plugin.refresh(self.context)
         excluded, shown = self.exclude(item, None)
         self.assertFalse(excluded)
         folders = domain.project_folders(str(self.root), application.FOLDERS_OFFERED)
@@ -488,10 +713,10 @@ class ExclusionTest(SessionTestCase):
 
     def test_excluding_a_project_folder_hides_its_sessions_until_restored(self) -> None:
         self.claude_transcript()
-        (item,) = PLUGIN.refresh(self.context)
+        (item,) = self.plugin.refresh(self.context)
         folder = exclusions.folder_key(str(self.root))
         self.assertTrue(self.exclude(item, {folder})[0])
-        self.assertEqual(list(PLUGIN.refresh(self.context)), [])
+        self.assertEqual(list(self.plugin.refresh(self.context)), [])
         self.assertEqual(
             exclusions.read_exclusions(self.root), {folder: f"Every session in {self.root}"}
         )
@@ -500,7 +725,7 @@ class ExclusionTest(SessionTestCase):
             self.root, self.context.options, ask=lambda *args, **kwargs: next(answers)
         )
         self.assertIn("restored", application.restore_session(context))
-        self.assertEqual(len(list(PLUGIN.refresh(self.context))), 1)
+        self.assertEqual(len(list(self.plugin.refresh(self.context))), 1)
 
     def test_folders_contain_their_subfolders_ignoring_case_and_slashes(self) -> None:
         inside = domain.is_within_folder
@@ -516,14 +741,14 @@ class ExclusionTest(SessionTestCase):
 
     def test_the_project_folder_action_opens_the_sessions_folder(self) -> None:
         self.claude_transcript()
-        (item,) = PLUGIN.refresh(self.context)
-        (action,) = PLUGIN.actions(item)
+        (item,) = self.plugin.refresh(self.context)
+        (action,) = self.plugin.actions(item)
         with patch.object(application.os, "startfile", create=True) as start:
             self.assertIsNone(action.run(item, self.context))
         start.assert_called_once_with(self.root)
         self.assertEqual(action.icon, "folder")
         with patch.object(application, "HOST_FEATURES", frozenset()):  # WinLauncher < 0.22.2.
-            (older,) = PLUGIN.actions(item)
+            (older,) = self.plugin.actions(item)
         self.assertEqual((older.label, older.icon), (action.label, ""))
         moved = replace(item, data={**item.data, "cwd": str(self.root / "gone")})
         with self.assertRaisesRegex(PluginError, "no longer exists"):
@@ -533,7 +758,7 @@ class ExclusionTest(SessionTestCase):
         self.claude_transcript()
         options = {**self.context.options, "excluded_names": "*launcher*"}
         context = PluginContext(self.root, options)
-        self.assertIn("no sessions", application.exclude_session(context))
+        self.assertIn("no sessions", self.plugin.exclude_session(context))
 
     def test_choice_list_stays_short_enough_for_the_host_dialog(self) -> None:
         long_label = "Claude Code: " + "t" * 150 + " · D:\\Projects\\Python\\MyProject"
@@ -560,7 +785,9 @@ class ExclusionTest(SessionTestCase):
         self.claude_transcript(OTHER_ID)
         exclusions.write_exclusions(self.root, {f"claude:{SESSION_ID}": "Hidden"})
         context = PluginContext(self.root, {**self.context.options, "limit": 1})
-        self.assertEqual([item.key for item in PLUGIN.refresh(context)], [f"claude:{OTHER_ID}"])
+        self.assertEqual(
+            [item.key for item in self.plugin.refresh(context)], [f"claude:{OTHER_ID}"]
+        )
 
 
 class ResumeTest(SessionTestCase):
@@ -657,7 +884,7 @@ class ResumeTest(SessionTestCase):
         item = PluginItem("bad", "Bad", data={"provider": "codex", "id": "--last; echo test"})
         with patch.object(terminal.subprocess, "Popen") as launch:
             with self.assertRaisesRegex(PluginError, "invalid session ID"):
-                PLUGIN.open(item, self.context)
+                self.plugin.open(item, self.context)
         launch.assert_not_called()
 
 

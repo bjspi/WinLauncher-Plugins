@@ -42,6 +42,7 @@ from .exclusions import (
     read_exclusions,
     write_exclusions,
 )
+from .readers.cache import Metadata, MetadataScan
 from .terminal import resume_session
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
@@ -107,10 +108,14 @@ class AISessionsPlugin(Plugin):
         ),
     )
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._metadata = Metadata()
+
     def refresh(self, context: PluginContext) -> Iterable[PluginItem]:
         with _user_facing_errors():
             rules = _exclusion_rules(read_exclusions(context.data_dir), context)
-            found = current_sessions(context)
+            found = self.current_sessions(context)
             if context.cancel.is_set():
                 return []
             visible = visible_sessions(
@@ -121,6 +126,21 @@ class AISessionsPlugin(Plugin):
                 time.time(),
             )
             return [session_item(session) for session in visible]
+
+    def current_sessions(self, context: PluginContext) -> list[Session]:
+        """Translate host settings once; readers have no dependency on the host SDK."""
+        sources = [
+            SessionSource(
+                provider, session_home(provider, str(context.options[_home_option(provider)]))
+            )
+            for provider in Provider
+            if context.options[provider.value]
+        ]
+        scan = MetadataScan(self._metadata)
+        sessions = collect_sessions(sources, context.cancel, context.log, scan)
+        if not context.cancel.is_set():
+            self._metadata = scan.current
+        return sessions
 
     def open(self, item: PluginItem, context: PluginContext) -> None:
         with _user_facing_errors():
@@ -161,9 +181,30 @@ class AISessionsPlugin(Plugin):
 
     def commands(self) -> tuple[PluginCommand, ...]:
         return (
-            PluginCommand("Exclude session…", exclude_session, forgets_items=True),
+            PluginCommand("Exclude session…", self.exclude_session, forgets_items=True),
             PluginCommand("Restore session…", restore_session, forgets_items=True),
         )
+
+    def exclude_session(self, context: PluginContext) -> str | None:
+        """Hide one explicitly chosen session while retaining its conversation files."""
+        with _user_facing_errors():
+            excluded = read_exclusions(context.data_dir)
+            rules = _exclusion_rules(excluded, context)
+            choices = {
+                session.key: session.description
+                for session in self.current_sessions(context)
+                if not rules.hides(session)
+            }
+            if not choices:
+                return "There are no sessions available to exclude."
+            key = choose_session(context.ask, choices, "Exclude session")
+            if key is None:
+                return None
+            excluded[key] = choices[key]
+            write_exclusions(context.data_dir, excluded)
+            return (
+                "Session excluded. Its conversation is kept. Use Restore session to show it again."
+            )
 
 
 @contextmanager
@@ -205,18 +246,6 @@ def _exclusion_description(choice: Choice, item: PluginItem) -> str:
     return f"Every session in {choice.detail}"
 
 
-def current_sessions(context: PluginContext) -> list[Session]:
-    """Translate host settings once; readers have no dependency on the host SDK."""
-    sources = [
-        SessionSource(
-            provider, session_home(provider, str(context.options[_home_option(provider)]))
-        )
-        for provider in Provider
-        if context.options[provider.value]
-    ]
-    return collect_sessions(sources, context.cancel, context.log)
-
-
 def session_item(session: Session) -> PluginItem:
     """Name and project are searchable; resume arguments stay in cached data."""
     title = session.display_title
@@ -249,26 +278,6 @@ def activity_label(moment: datetime, today: date) -> str:
     days_ago = (today - moment.date()).days
     day = NAMED_DAYS_AGO.get(days_ago) or moment.strftime(ACTIVITY_DATE_FORMAT)
     return f"{day} {moment.strftime(ACTIVITY_TIME_FORMAT)}"
-
-
-def exclude_session(context: PluginContext) -> str | None:
-    """Hide one explicitly chosen session while retaining its conversation files."""
-    with _user_facing_errors():
-        excluded = read_exclusions(context.data_dir)
-        rules = _exclusion_rules(excluded, context)
-        choices = {
-            session.key: session.description
-            for session in current_sessions(context)
-            if not rules.hides(session)
-        }
-        if not choices:
-            return "There are no sessions available to exclude."
-        key = choose_session(context.ask, choices, "Exclude session")
-        if key is None:
-            return None
-        excluded[key] = choices[key]
-        write_exclusions(context.data_dir, excluded)
-        return "Session excluded. Its conversation is kept. Use Restore session to show it again."
 
 
 def restore_session(context: PluginContext) -> str | None:

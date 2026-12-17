@@ -102,7 +102,28 @@ accidentally resume against another history. A default installation is left with
 the variable: with `CLAUDE_CONFIG_DIR` set, Claude Code moves `.claude.json` from the
 profile into that folder and would start without the user's global state.
 
-SQLite connections use read-only mode and a one-second lock timeout. Transcript
+The first refresh after loading the plugin reads the local history. Later refreshes
+reuse metadata in memory for files with the same path, size and modification time
+(in nanoseconds). Copilot workspaces and the Codex title index are tracked separately
+from transcripts. Renaming a session through either source leaves unchanged
+transcripts untouched. SQLite metadata is queried on every refresh so changes in
+the write-ahead log take effect too. An edit that preserves both file size and
+modification time can go undetected, particularly on filesystems with coarse
+timestamps.
+
+Each completed scan replaces the previous snapshot, dropping deleted files and
+disabled sources. Cancelled scans leave the snapshot intact. Files that failed to
+read or changed during extraction are retried on the next scan. Age, exclusions
+and the result limit are applied afresh. No additional cache file is written.
+Each provider contributes at most its 5,000 most recently modified transcripts,
+even with the age window set to zero. Older transcripts are checked for changes
+without reading their contents. A new write can bring one back into the selection.
+The Codex title cache only keeps names for selected rollouts. Within this selection
+the usual message activity, exclusions and count limit determine the results.
+
+SQLite connections use read-only mode and a one-second lock timeout. If the
+Codex database stays locked, the plugin skips Codex until the next refresh
+to avoid a full rollout scan. Transcript
 readers sample at most 128 KiB from each end of a file; they do not load entire
 large conversations. Invalid JSON records are skipped. Missing providers yield
 no sessions, and a filesystem or SQLite failure in one provider is logged while
@@ -128,6 +149,7 @@ plugins/ai_sessions/
     exclusions.py                  Durable exclusion storage and explicit selection
     terminal.py                    Windows terminal and CLI integration
     readers/
+      cache.py                     Per-file metadata and scan snapshots
       records.py                   Bounded JSONL reads and read-only SQLite access
       codex.py                     Codex format adapter
       claude.py                    Claude Code format adapter

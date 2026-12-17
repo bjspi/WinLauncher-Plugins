@@ -7,24 +7,30 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Iterator
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
-from ..domain import Provider, Session, valid_id
-from .records import modified_time, plain_path, read_database, sampled_records, text, timestamp
+from ..domain import Provider, Session, compact_title, valid_id
+from .cache import FileEntry, MetadataScan, recent_transcripts, source_file
+from .records import plain_path, read_database, sampled_records, text, timestamp
 
 DATABASE_PREFIX = "state_"
 TITLE_INDEX_FILE = "session_index.jsonl"
 SESSION_META_TYPE = "session_meta"
 EXEC_SOURCE = "exec"
 SUBAGENT_MARKER = "subagent"
+TRANSIENT_DATABASE_ERRORS = ("SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_READONLY_RECOVERY")
 
 
-def codex_sessions(home: Path, cancel: threading.Event, log: logging.Logger) -> Iterator[Session]:
+def codex_sessions(
+    home: Path, cancel: threading.Event, log: logging.Logger, scan: MetadataScan
+) -> Iterator[Session]:
     """Use Codex's metadata database, falling back to rollouts on older versions."""
     database = _latest_database(home)
     rows = _thread_rows(database, log) if database else None
     if rows is None:
-        yield from _rollout_sessions(home, cancel)
+        yield from _rollout_sessions(home, cancel, scan)
     else:
         yield from _database_sessions(rows, home, cancel)
 
@@ -47,9 +53,12 @@ def _thread_rows(database: Path, log: logging.Logger) -> list[sqlite3.Row] | Non
         return read_database(
             database,
             f"SELECT id, {title} AS title, cwd, updated_at, source, rollout_path FROM threads "
-            "WHERE archived = 0 ORDER BY updated_at DESC",
+            "WHERE archived = 0",
         )
     except sqlite3.Error as exc:
+        # A temporary lock should not trigger thousands of cold transcript reads.
+        if getattr(exc, "sqlite_errorname", "").startswith(TRANSIENT_DATABASE_ERRORS):
+            raise
         log.info("Codex metadata unavailable; reading rollouts: %s", exc)
         return None
 
@@ -57,11 +66,16 @@ def _thread_rows(database: Path, log: logging.Logger) -> list[sqlite3.Row] | Non
 def _database_sessions(
     rows: list[sqlite3.Row], home: Path, cancel: threading.Event
 ) -> Iterator[Session]:
+    by_path: dict[Path, sqlite3.Row] = {}
     for row in rows:
         if cancel.is_set():
             return
-        if not _is_interactive(row["source"]) or not Path(text(row["rollout_path"])).is_file():
-            continue
+        if _is_interactive(row["source"]):
+            by_path[Path(text(row["rollout_path"]))] = row
+    for source in recent_transcripts(by_path, cancel):
+        if cancel.is_set():
+            return
+        row = by_path[source.path]
         yield Session(
             Provider.CODEX,
             text(row["id"]),
@@ -72,23 +86,30 @@ def _database_sessions(
         )
 
 
-def _rollout_sessions(home: Path, cancel: threading.Event) -> Iterator[Session]:
-    titles = _index_titles(home, cancel)
-    for path in (home / "sessions").glob("**/*.jsonl"):
+def _rollout_sessions(home: Path, cancel: threading.Event, scan: MetadataScan) -> Iterator[Session]:
+    extract = partial(_rollout_session, home=home)
+    sessions = []
+    for source in recent_transcripts((home / "sessions").glob("**/*.jsonl"), cancel):
         if cancel.is_set():
             return
-        payload = _session_metadata(path)
-        if payload is None or not _is_interactive(payload.get("source")):
-            continue
-        session_id = text(payload.get("id")) or text(payload.get("session_id"))
-        yield Session(
-            Provider.CODEX,
-            session_id,
-            titles.get(session_id, ""),
-            plain_path(text(payload.get("cwd"))),
-            modified_time(path),
-            home,
-        )
+        session = scan.rollouts.read(source, extract)
+        if session is not None and valid_id(session.id):
+            sessions.append(session)
+    ids = {session.id for session in sessions}
+    titles = _index_titles(home / TITLE_INDEX_FILE, ids, cancel, scan)
+    for session in sessions:
+        yield replace(session, title=titles.get(session.id, ""))
+
+
+def _rollout_session(path: Path, modified: float, home: Path) -> Session | None:
+    """Names belong to the separate index and can change independently."""
+    payload = _session_metadata(path)
+    if payload is None or not _is_interactive(payload.get("source")):
+        return None
+    session_id = text(payload.get("id")) or text(payload.get("session_id"))
+    return Session(
+        Provider.CODEX, session_id, "", plain_path(text(payload.get("cwd"))), modified, home
+    )
 
 
 def _session_metadata(path: Path) -> dict[str, object] | None:
@@ -106,12 +127,29 @@ def _is_interactive(source: object) -> bool:
     return source != EXEC_SOURCE and SUBAGENT_MARKER not in text(source)
 
 
-def _index_titles(home: Path, cancel: threading.Event) -> dict[str, str]:
+def _index_titles(
+    path: Path, ids: set[str], cancel: threading.Event, scan: MetadataScan
+) -> dict[str, str]:
+    """Retain names only for selected rollouts, including known missing names."""
+    source = source_file(path)
+    if not ids or source is None:
+        return {}
+    previous = scan.previous_titles
+    if previous and previous.source == source and previous.value.keys() == ids:
+        scan.current.titles = previous
+        return previous.value
+    try:
+        titles = _read_titles(path, ids, cancel)
+    except OSError:
+        return {}
+    if not cancel.is_set() and source_file(path) == source:
+        scan.current.titles = FileEntry(source, titles)
+    return titles
+
+
+def _read_titles(path: Path, ids: set[str], cancel: threading.Event) -> dict[str, str]:
     """Read the append-only name index; the latest entry for an id wins."""
-    titles: dict[str, str] = {}
-    path = home / TITLE_INDEX_FILE
-    if not path.is_file():
-        return titles
+    titles = dict.fromkeys(ids, "")
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
             if cancel.is_set():
@@ -120,6 +158,6 @@ def _index_titles(home: Path, cancel: threading.Event) -> dict[str, str]:
                 record = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(record, dict) and valid_id(record.get("id")):
-                titles[record["id"]] = text(record.get("thread_name"))
+            if isinstance(record, dict) and text(record.get("id")) in ids:
+                titles[record["id"]] = compact_title(text(record.get("thread_name")))
     return titles

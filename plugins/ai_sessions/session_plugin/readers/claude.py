@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 
-from ..domain import Provider, Session, valid_id
-from .records import message_text, modified_time, sampled_records, text, timestamp
+from ..domain import Provider, Session, compact_title, valid_id
+from .cache import MetadataScan, recent_transcripts
+from .records import message_text, sampled_records, text, timestamp
 
 MESSAGE_TYPES = ("user", "assistant")
 # `claude -p` and the Agent SDK record entrypoints such as "sdk-cli": no conversation
@@ -18,22 +20,24 @@ NON_INTERACTIVE_ENTRYPOINT_PREFIX = "sdk"
 COMMAND_MARKUP = ("<local-command-", "<command-")
 
 
-def claude_sessions(home: Path, cancel: threading.Event, log: logging.Logger) -> Iterator[Session]:
+def claude_sessions(
+    home: Path, cancel: threading.Event, log: logging.Logger, scan: MetadataScan
+) -> Iterator[Session]:
     """Read top-level transcripts only; subagents live in nested subdirectories.
 
     `log` belongs to the signature all readers share; this format has nothing to report.
     """
-    for path in (home / "projects").glob("*/*.jsonl"):
+    extract = partial(_claude_session, home=home)
+    paths = (path for path in (home / "projects").glob("*/*.jsonl") if valid_id(path.stem))
+    for source in recent_transcripts(paths, cancel):
         if cancel.is_set():
             return
-        if not valid_id(path.stem):
-            continue
-        session = _claude_session(path, home)
+        session = scan.claude.read(source, extract)
         if session is not None:
             yield session
 
 
-def _claude_session(path: Path, home: Path) -> Session | None:
+def _claude_session(path: Path, modified: float, home: Path) -> Session | None:
     """Prefer a chosen name over an AI title, then fall back to the first user text.
 
     Sidechains and non-interactive runs are not conversations to return to, and a
@@ -66,9 +70,9 @@ def _claude_session(path: Path, home: Path) -> Session | None:
     return Session(
         Provider.CLAUDE,
         path.stem,
-        custom_title or generated_title or first_prompt,
+        compact_title(custom_title or generated_title or first_prompt),
         cwd,
-        last_message or modified_time(path),
+        last_message or modified,
         home,
     )
 

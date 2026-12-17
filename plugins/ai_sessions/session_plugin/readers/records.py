@@ -43,14 +43,6 @@ def plain_path(value: str) -> str:
     return value.removeprefix(LONG_PATH_PREFIX)
 
 
-def modified_time(path: Path) -> float:
-    """The activity fallback; a transcript deleted meanwhile just sorts last."""
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
-
-
 def sampled_records(path: Path) -> Iterator[dict[str, object]]:
     """Read complete records at both ends, never an entire large transcript."""
     for chunk in _samples(path):
@@ -65,18 +57,15 @@ def sampled_records(path: Path) -> Iterator[dict[str, object]]:
 
 def _samples(path: Path) -> tuple[bytes, ...]:
     """The whole of a small file; of a large one, the complete lines at either end."""
-    try:
-        with path.open("rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
-            if size <= SAMPLE_BYTES:
-                return (stream.read(SAMPLE_BYTES),)
-            head = stream.read(SAMPLE_BYTES).rpartition(b"\n")[0]
-            # One byte earlier: if that byte ends a line, the tail starts with a whole record.
-            stream.seek(max(SAMPLE_BYTES, size - SAMPLE_BYTES) - 1)
-            tail = stream.read(SAMPLE_BYTES + 1).partition(b"\n")[2]
-            return (head, tail)
-    except OSError:
-        return ()
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size <= SAMPLE_BYTES:
+            return (stream.read(SAMPLE_BYTES),)
+        head = stream.read(SAMPLE_BYTES).rpartition(b"\n")[0]
+        # One byte earlier: if that byte ends a line, the tail starts with a whole record.
+        stream.seek(max(SAMPLE_BYTES, size - SAMPLE_BYTES) - 1)
+        tail = stream.read(SAMPLE_BYTES + 1).partition(b"\n")[2]
+        return (head, tail)
 
 
 def message_text(content: object) -> str:
