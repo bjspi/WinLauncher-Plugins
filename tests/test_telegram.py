@@ -21,7 +21,7 @@ from unittest.mock import patch
 from telethon import errors
 from telethon.tl.types import Channel, ChatPhotoEmpty, User, Username, UserProfilePhoto
 from telethon.tl.types import Chat as BasicGroup
-from winlauncher.plugins.api import PluginContext, PluginError
+from winlauncher.plugins.api import PluginContext, PluginError, PluginItem
 from winlauncher.plugins.config import PluginConfig
 from winlauncher.plugins.host import PluginHost
 from winlauncher.plugins.registry import Discovery, discover_plugins
@@ -54,7 +54,7 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(found.problems, [])
         self.assertIn("telegram", [plugin.id for plugin in found.plugins])
         source = found.sources["telegram"]
-        self.assertEqual((source.origin, source.version), ("telegram", "1.2.0"))
+        self.assertEqual((source.origin, source.version), ("telegram", "1.2.1"))
         self.assertEqual(source.folder, PLUGINS / "telegram")
         plugin = next(plugin for plugin in found.plugins if plugin.id == "telegram")
         self.assertEqual((plugin.label, plugin.keyword), ("Telegram", "tg"))
@@ -93,6 +93,50 @@ class TelegramLinkTest(unittest.TestCase):
             ),
         )
         self.assertIsNone(telegram.chat_item(Chat("group", 5, "Family"), None))
+
+
+class OpenTest(unittest.TestCase):
+    """A closed Telegram Desktop is started before a link only its loaded chats answer."""
+
+    PHONE_LINK = "tg://resolve?phone=49170"
+
+    def opened(self, link: str, *, runs: list[bool]) -> list[str]:
+        """The links handed to Windows; `runs` answers each look for Telegram Desktop."""
+        links: list[str] = []
+        context = PluginContext(data_dir=Path(), options={})
+        with (
+            patch.object(telegram.api, "open_target", side_effect=links.append),
+            patch.object(telegram, "telegram_desktop_runs", side_effect=runs),
+            patch.object(telegram, "START_POLL_S", 0),
+            patch.object(telegram, "CHATS_LOAD_S", 0),
+        ):
+            telegram.TelegramPlugin().open(PluginItem("user:1", "Anna", link), context)
+        return links
+
+    def test_a_closed_telegram_is_started_first(self):
+        for link in (self.PHONE_LINK, "tg://privatepost?channel=77"):
+            with self.subTest(link):
+                self.assertEqual(
+                    self.opened(link, runs=[False, False, True]), [telegram.START_LINK, link]
+                )
+
+    def test_a_running_telegram_and_usernames_open_at_once(self):
+        self.assertEqual(self.opened(self.PHONE_LINK, runs=[True]), [self.PHONE_LINK])
+        username_link = "tg://resolve?domain=anna_s"
+        self.assertEqual(self.opened(username_link, runs=[]), [username_link])
+
+    def test_a_telegram_that_does_not_start_is_reported(self):
+        with (
+            patch.object(telegram, "START_TIMEOUT_S", 0),
+            self.assertRaisesRegex(PluginError, "did not start"),
+        ):
+            self.opened(self.PHONE_LINK, runs=[False, False])
+
+    def test_the_instance_pipe_tells_whether_telegram_runs(self):
+        pipe = f"Global\\0123abcd{telegram.INSTANCE_PIPE_SUFFIX}"
+        for pipes, runs in ((["other", pipe], True), (["other"], False)):
+            with patch.object(telegram.os, "listdir", return_value=pipes):
+                self.assertEqual(telegram.telegram_desktop_runs(), runs)
 
 
 class DialogConversionTest(unittest.TestCase):

@@ -138,6 +138,10 @@ whose number is hidden (`tg://user?id=` does not work there), so the plugin leav
 those chats out. A peer kind the installed Telethon does not model is skipped, so
 one unknown chat cannot stop the list.
 
+Links by phone number or id work only once Telegram Desktop has loaded its chats.
+If it is closed, the plugin starts it and opens such a chat about four seconds
+later; chats with a username open at once.
+
 ### Leaving chats out
 
 - **Hide large groups** (off by default) leaves out every group with at least

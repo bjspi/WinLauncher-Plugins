@@ -10,6 +10,11 @@ Telegram Desktop opens a chat from a `tg://` link, but only by username
 channels, by id (`privatepost?channel=`). It has no link for basic groups or for
 people without a username whose number is hidden; those chats are left out.
 
+Links by phone number or id only work once Telegram Desktop has loaded its chats:
+before that it asks the server, which does not find people who hide their number
+from such lookups, nor private groups. So a closed Telegram Desktop is started
+first, and gets such a link when its chats are there.
+
 Two filters keep the list to the chats one actually opens: large groups can be
 left out by their member count, and *Choose chats…* unticks single chats for
 good. The chooser lists the chats of the last refresh, so it needs no network.
@@ -19,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import time
 from collections.abc import Iterable, Mapping
@@ -48,6 +54,15 @@ MEMBERS_FILE = "member-counts.json"  # Supergroup sizes Telegram's dialog list l
 MEMBER_LOOKUPS_PER_REFRESH = 20  # The rest follow in later refreshes; spares flood limits.
 MEMBER_COUNT_MAX_AGE_S = 24 * 60 * 60  # Groups grow and shrink; ask again after a day.
 CONNECT_TIMEOUT_S = 15
+USERNAME_LINK = "tg://resolve?domain="
+START_LINK = "tg://"  # Names no chat: only starts Telegram Desktop.
+PIPES_FOLDER = "//./pipe/"
+# Ends the name of the pipe every running Telegram Desktop listens on, Store and
+# portable versions alike; it is how a second start finds the first.
+INSTANCE_PIPE_SUFFIX = "-{87A94AB0-E370-4cde-98D3-ACC110C5967D}"
+START_TIMEOUT_S = 15
+START_POLL_S = 0.2
+CHATS_LOAD_S = 4  # Telegram Desktop does not tell when; measured below 3 s after its start.
 GROUP_KINDS = ("group", "supergroup")  # Basic groups and supergroups: both have members.
 # What the running WinLauncher offers; empty before 0.22.2. "command_states" (0.23.6)
 # shows Sign in or Sign out as it fits; older versions show both buttons always.
@@ -103,13 +118,38 @@ class ListedChat:
 def chat_link(chat: Chat) -> str:
     """The `tg://` link Telegram Desktop opens the chat with; empty if it has none."""
     if chat.username:
-        return f"tg://resolve?domain={chat.username}"
+        return f"{USERNAME_LINK}{chat.username}"
     if chat.kind in ("user", "bot", "self") and chat.phone:
         return f"tg://resolve?phone={_DIGITS.sub('', chat.phone)}"
     if chat.kind in ("supergroup", "channel"):
         post = f"&post={chat.last_message_id}" if chat.last_message_id else ""
         return f"tg://privatepost?channel={chat.id}{post}"
     return ""
+
+
+def needs_loaded_chats(link: str) -> bool:
+    """Whether Telegram Desktop finds the chat only among those it has loaded."""
+    return not link.startswith(USERNAME_LINK)
+
+
+def telegram_desktop_runs() -> bool:
+    try:
+        pipes = os.listdir(PIPES_FOLDER)
+    except OSError:
+        return True  # Unknown: open the link at once instead of waiting for nothing.
+    return any(name.endswith(INSTANCE_PIPE_SUFFIX) for name in pipes)
+
+
+def start_telegram_desktop(context: PluginContext) -> None:
+    """Start Telegram Desktop and give it time to load its chats."""
+    api.open_target(START_LINK)
+    deadline = time.monotonic() + START_TIMEOUT_S
+    while not telegram_desktop_runs():
+        if time.monotonic() >= deadline:
+            raise PluginError("Telegram Desktop did not start.")
+        if context.cancel.wait(START_POLL_S):
+            return
+    context.cancel.wait(CHATS_LOAD_S)
 
 
 _KIND_LABELS = {
@@ -174,6 +214,13 @@ class TelegramPlugin(Plugin):
         if credentials is None:
             raise SetupRequired("Sign in to Telegram first.")
         return _run(self._list(context, credentials))
+
+    def open(self, item: PluginItem, context: PluginContext) -> None:
+        if needs_loaded_chats(item.target) and not telegram_desktop_runs():
+            start_telegram_desktop(context)
+            if context.cancel.is_set():
+                return
+        super().open(item, context)
 
     def commands(self) -> tuple[PluginCommand, ...]:
         if "command_states" not in HOST_FEATURES:
