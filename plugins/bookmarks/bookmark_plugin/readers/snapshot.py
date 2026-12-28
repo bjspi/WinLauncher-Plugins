@@ -15,7 +15,7 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 SIDE_FILE_SUFFIXES = ("-wal", "-journal")
@@ -78,7 +78,8 @@ def _snapshot(database: Path, folder: Path) -> Path:
             copy.with_name(side.name).unlink(missing_ok=True)
         shutil.copyfile(database, copy)
         for side in sides:
-            if side.exists():
+            # A closing browser removes them; the comparison below notices one just gone.
+            with suppress(FileNotFoundError):
                 shutil.copyfile(side, copy.with_name(side.name))
         if before == [_state(path) for path in (database, *sides)]:
             return copy

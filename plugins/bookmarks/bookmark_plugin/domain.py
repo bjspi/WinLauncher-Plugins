@@ -133,8 +133,10 @@ def parse_patterns(text: str) -> tuple[str, ...]:
 
 
 def is_openable(url: str) -> bool:
+    """Whether the address names a site and opens in a browser rather than runs something."""
     try:
-        return urlsplit(url).scheme.lower() in OPENABLE_SCHEMES
+        parts = urlsplit(url)
+        return parts.scheme.lower() in OPENABLE_SCHEMES and bool((parts.hostname or "").strip())
     except ValueError:
         return False
 

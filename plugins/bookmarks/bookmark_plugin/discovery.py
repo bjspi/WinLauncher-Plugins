@@ -60,11 +60,12 @@ def detected_sources() -> list[ProfileSource]:
 
     A browser counts as present when it left a profile here. Its registered program
     would say less: it misses per-user and Store installations, and what can be read
-    is what matters.
+    is what matters. An installed and a Store Firefox may share a profile, which then
+    counts once.
     """
     local = _user_folder("LOCALAPPDATA", Path("AppData", "Local"))
     roaming = _user_folder("APPDATA", Path("AppData", "Roaming"))
-    return [
+    found = [
         *chromium_sources(local / CHROME_DATA, "Chrome", "chrome"),
         *chromium_sources(local / EDGE_DATA, "Edge", "edge"),
         *chromium_sources(local / BRAVE_DATA, "Brave", "brave"),
@@ -75,6 +76,7 @@ def detected_sources() -> list[ProfileSource]:
             for source in firefox_sources(store_data, "Firefox")
         ),
     ]
+    return list({source.key: source for source in found}.values())
 
 
 def custom_sources(text: str) -> CustomSources:

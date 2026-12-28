@@ -174,12 +174,11 @@ def restore_bookmarks(context: PluginContext) -> str | None:
     """Untick exclusions to list those bookmarks again."""
     with _user_facing_errors():
         excluded = read_exclusions(context.data_dir)
+    # Numbered: a folder's name may hold the separator, so two can read the same.
+    folders = {f"folder:{number}": folder for number, folder in enumerate(excluded.folders)}
     rows = {
         **{f"address:{url}": (title, url) for url, title in excluded.addresses.items()},
-        **{
-            f"folder:{LOCATION_SEPARATOR.join(folder)}": ("Folder", LOCATION_SEPARATOR.join(folder))
-            for folder in excluded.folders
-        },
+        **{key: ("Folder", LOCATION_SEPARATOR.join(folder)) for key, folder in folders.items()},
     }
     if not rows:
         return "No bookmark is excluded. Right-click a bookmark in the results to exclude it."
@@ -192,11 +191,7 @@ def restore_bookmarks(context: PluginContext) -> str | None:
         return None
     kept = Exclusions(
         {url: title for url, title in excluded.addresses.items() if f"address:{url}" in ticked},
-        tuple(
-            folder
-            for folder in excluded.folders
-            if f"folder:{LOCATION_SEPARATOR.join(folder)}" in ticked
-        ),
+        tuple(folder for key, folder in folders.items() if key in ticked),
     )
     with _user_facing_errors():
         write_exclusions(context.data_dir, kept)

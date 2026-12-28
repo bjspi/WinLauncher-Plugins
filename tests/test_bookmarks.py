@@ -6,6 +6,7 @@ import importlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -17,7 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from winlauncher.plugins.api import PluginContext, PluginError, SetupRequired
-from winlauncher.plugins.host import MAX_ITEMS
+from winlauncher.plugins.cache import MAX_ITEMS
 from winlauncher.plugins.registry import discover_plugins
 
 PLUGINS = Path(__file__).resolve().parent.parent / "plugins"
@@ -225,6 +226,28 @@ class FirefoxTest(BookmarksTestCase):
             copy = snapshot._snapshot(places, folder)
         self.assertFalse(copy.with_name(wal.name).exists())
 
+    def test_a_log_gone_before_it_is_copied_starts_another_attempt(self):
+        places = self.root / "profile" / "places.sqlite"
+        write_places(places)
+        wal = places.with_name("places.sqlite-wal")
+        wal.write_bytes(b"frames")
+        copy_file = shutil.copyfile
+
+        def copy_after_firefox_closed(source: Path, target: Path) -> None:
+            if source == wal:
+                wal.unlink()
+            copy_file(source, target)
+
+        folder = self.root / "copy"
+        folder.mkdir()
+        with (
+            patch.object(snapshot.shutil, "copyfile", copy_after_firefox_closed),
+            patch.object(snapshot.time, "sleep") as sleep,
+        ):
+            copy = snapshot._snapshot(places, folder)
+        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual([path.name for path in folder.iterdir()], [copy.name])
+
     def test_a_database_that_keeps_changing_is_reported_after_waiting(self):
         places = self.root / "profile" / "places.sqlite"
         write_places(places)
@@ -373,6 +396,18 @@ Default=Profiles/abc.listed
         (chrome / "Local State").write_text(json.dumps(state), encoding="utf-8")
         self.assertEqual(discovery.chromium_sources(chrome, "Chrome", "c")[0].profile, "Default")
 
+    def test_a_profile_two_firefox_installations_share_is_found_once(self):
+        shared, local, roaming = (self.root / name for name in ("shared", "local", "roaming"))
+        write_places(shared / "places.sqlite")
+        store_data = local / str(discovery.FIREFOX_STORE_DATA).replace("*", "abc")
+        for data in (roaming / discovery.FIREFOX_DATA, store_data):
+            data.mkdir(parents=True)
+            (data / "profiles.ini").write_text(
+                f"[Profile0]\nName=Main\nIsRelative=0\nPath={shared}\n", encoding="utf-8"
+            )
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local), "APPDATA": str(roaming)}):
+            self.assertEqual(len(discovery.detected_sources()), 1)
+
     def test_a_drive_root_shows_whole_as_the_profile(self):
         self.assertEqual(discovery._folder_label(Path("E:/")), str(Path("E:/")))
 
@@ -426,6 +461,14 @@ class FaviconsTest(BookmarksTestCase):
         self.assertNotIn("https://unwanted.example/", icons.pages)
         self.assertNotIn("unwanted.example", icons.sites)
         self.assertEqual(list(self.data_dir.iterdir()), [])  # The copy is gone.
+
+    def test_an_icon_without_data_leaves_the_next_best(self):
+        path = self.root / "Favicons"
+        page = "https://a.example/page"
+        write_chromium_favicons(path, (page, b"", 32), (page, PNG, 16))
+        store = domain.IconStore(path, domain.IconFormat.CHROMIUM_FAVICONS)
+        icons = favicons.read_favicons(store, self.data_dir, {page})
+        self.assertEqual(icons.for_url(page).data, PNG)
 
     def test_firefox_prefers_vector_icons_and_knows_site_icons(self):
         path = self.root / "favicons.sqlite"
@@ -498,8 +541,17 @@ class IconFilesTest(BookmarksTestCase):
         self.assertEqual(files.path_for(None), "")
         stale = Path(first).with_name("stale.png")
         stale.write_bytes(PNG)
+        foreign = stale.with_name(".nobackup")
+        foreign.write_bytes(b"")
         files.remove_unused()
-        self.assertEqual(list(Path(first).parent.iterdir()), [Path(first)])
+        self.assertEqual(sorted(Path(first).parent.iterdir()), sorted([foreign, Path(first)]))
+
+    def test_an_icon_still_being_drawn_does_not_fail_the_refresh(self):
+        files = icon_files.IconFiles(self.data_dir)
+        old = Path(files.path_for(domain.IconImage(PNG, 16)))
+        with patch.object(Path, "unlink", side_effect=PermissionError):
+            icon_files.IconFiles(self.data_dir).remove_unused()
+        self.assertTrue(old.exists())
 
 
 class AddressTest(unittest.TestCase):
@@ -535,6 +587,8 @@ class VisibilityTest(unittest.TestCase):
             "chrome://settings",
             "ms-msdt:x",
             "http://[",
+            "http:",
+            "http:// /",
         ):
             with self.subTest(url=url):
                 self.assertFalse(domain.is_openable(url))
@@ -644,6 +698,14 @@ class RefreshTest(BookmarksTestCase):
         self.assertIn("1 restored", application.restore_bookmarks(context))
         self.assertEqual([row.detail for row in shown], ["Chrome › Personal › Bookmarks bar"])
         self.assertEqual(len(self.refreshed(source)), 1)
+
+    def test_folders_that_read_the_same_are_restored_one_by_one(self):
+        folders = (("Chrome", "Personal", "A", "B"), ("Chrome", "Personal", "A › B"))
+        exclusions.write_exclusions(self.data_dir, domain.Exclusions(folders=folders))
+        context, shown = self.choose_with({"folder:1"})
+        self.assertIn("1 restored", application.restore_bookmarks(context))
+        self.assertEqual(len(shown), 2)
+        self.assertEqual(exclusions.read_exclusions(self.data_dir).folders, folders[1:])
 
     def test_an_excluded_bookmark_is_hidden_in_every_browser(self):
         (item,) = self.refreshed(self.source())

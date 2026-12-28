@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 from pathlib import Path
 
@@ -19,6 +20,11 @@ SIGNATURES = (
     (b"\xff\xd8\xff", ".jpg"),
 )
 WEBP_CONTAINER, WEBP_FORMAT, WEBP_FORMAT_AT = b"RIFF", b"WEBP", slice(8, 12)
+WEBP_SUFFIX, SVG_SUFFIX = ".webp", ".svg"
+# What this plugin writes here. Anything else in the folder is not its own to delete.
+OWN_SUFFIXES = frozenset(
+    {*(suffix for _, suffix in SIGNATURES), WEBP_SUFFIX, SVG_SUFFIX, TEMPORARY_SUFFIX}
+)
 SVG_HEAD_BYTES = 1024
 SVG_LEADING = b"\xef\xbb\xbf \t\r\n"  # A byte order mark and whitespace before the markup.
 
@@ -45,12 +51,17 @@ class IconFiles:
         return str(path)
 
     def remove_unused(self) -> None:
-        """Delete the icons of bookmarks that are gone; call it after a complete refresh."""
+        """Delete the icons of bookmarks that are gone; call it after a complete refresh.
+
+        One that WinLauncher is drawing at this moment cannot be deleted; a later
+        refresh removes it, rather than this one failing over it.
+        """
         if not self.folder.is_dir():
             return
         for file in self.folder.iterdir():
-            if file not in self._used:
-                file.unlink(missing_ok=True)
+            if file.suffix in OWN_SUFFIXES and file not in self._used:
+                with contextlib.suppress(OSError):
+                    file.unlink()
 
     def _write(self, path: Path, data: bytes) -> None:
         """Replace atomically, so WinLauncher never draws half a file."""
@@ -66,8 +77,8 @@ def image_suffix(data: bytes) -> str | None:
         if data.startswith(signature):
             return suffix
     if data.startswith(WEBP_CONTAINER) and data[WEBP_FORMAT_AT] == WEBP_FORMAT:
-        return ".webp"
+        return WEBP_SUFFIX
     head = data[:SVG_HEAD_BYTES].lstrip(SVG_LEADING).lower()
     if head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in head):
-        return ".svg"
+        return SVG_SUFFIX
     return None
