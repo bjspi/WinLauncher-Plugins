@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -24,7 +25,11 @@ def text(value: object) -> str:
 def timestamp(value: object) -> float:
     """Normalize Unix seconds and ISO dates; unknown activity sorts last."""
     if isinstance(value, (int, float)):
-        return float(value)
+        try:
+            seconds = float(value)
+        except OverflowError:
+            return 0.0
+        return seconds if math.isfinite(seconds) else 0.0
     if isinstance(value, str):
         try:
             return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
@@ -49,21 +54,22 @@ def sampled_records(path: Path) -> Iterator[dict[str, object]]:
         for line in chunk.splitlines():
             try:
                 record = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict):
                 yield record
 
 
 def _samples(path: Path) -> tuple[bytes, ...]:
-    """The whole of a small file; of a large one, the complete lines at either end."""
+    """The whole of a file both samples would cover; of a larger one, the complete lines
+    at either end."""
     with path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
-        if size <= SAMPLE_BYTES:
-            return (stream.read(SAMPLE_BYTES),)
+        if size <= 2 * SAMPLE_BYTES:  # Cut in two, it would lose the line in the middle.
+            return (stream.read(2 * SAMPLE_BYTES),)
         head = stream.read(SAMPLE_BYTES).rpartition(b"\n")[0]
         # One byte earlier: if that byte ends a line, the tail starts with a whole record.
-        stream.seek(max(SAMPLE_BYTES, size - SAMPLE_BYTES) - 1)
+        stream.seek(size - SAMPLE_BYTES - 1)
         tail = stream.read(SAMPLE_BYTES + 1).partition(b"\n")[2]
         return (head, tail)
 

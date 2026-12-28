@@ -42,7 +42,10 @@ def collect_sessions(
         if cancel.is_set():
             break
         for session in _readable_sessions(source, cancel, log, scan):
-            if valid_id(session.id) and session.cwd:
+            if not valid_id(session.id) or not session.cwd:
+                continue
+            known = sessions.get(session.key)  # A copied transcript repeats its id.
+            if known is None or session.updated > known.updated:
                 sessions[session.key] = session
     return sorted(sessions.values(), key=lambda session: session.updated, reverse=True)
 

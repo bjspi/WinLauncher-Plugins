@@ -6,6 +6,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from fnmatch import fnmatchcase
+from itertools import islice
 from pathlib import Path, PureWindowsPath
 from typing import TypeGuard
 from uuid import UUID
@@ -185,11 +186,15 @@ def visible_sessions(
     limit: int,
     now: float,
 ) -> list[Session]:
-    """Apply exclusions and the age window before the count limit."""
+    """Apply exclusions and the age window before the count limit.
+
+    Stops at the limit: the rules cost far more than anything else here, every
+    minute, and a long history holds thousands of sessions beyond it.
+    """
     cutoff = now - max_age_days * SECONDS_PER_DAY if max_age_days else 0
-    visible = [
+    visible = (
         session
         for session in newest_first
         if session.updated >= cutoff and not rules.hides(session)
-    ]
-    return visible[:limit]
+    )
+    return list(islice(visible, limit))

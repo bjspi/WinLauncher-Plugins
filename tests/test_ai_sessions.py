@@ -93,7 +93,7 @@ class DiscoveryTest(SessionTestCase):
 
     def test_routes_icons_manifest_and_host_search(self) -> None:
         self.assertEqual(FOUND.problems, [])
-        self.assertEqual(FOUND.sources[PLUGIN.id].version, "1.2.1")
+        self.assertEqual(FOUND.sources[PLUGIN.id].version, "1.2.2")
         self.assertEqual({route.id for route in PLUGIN.routes}, {p.value for p in domain.Provider})
         icons = {
             application.session_item(
@@ -178,6 +178,38 @@ class ReadersTest(SessionTestCase):
                 json.dumps({"type": "custom-title", "customTitle": "Renamed recently"}) + "\n"
             )
         self.assertEqual(self.plugin.current_sessions(self.context)[0].title, "Renamed recently")
+
+    def test_a_record_in_the_middle_of_a_file_two_samples_cover_is_kept(self) -> None:
+        path = self.root / "transcript.jsonl"
+        sizes = (records.SAMPLE_BYTES - 1000, 3000, 10)  # The second crosses the boundary.
+        write_records(path, [{"n": n, "text": "x" * size} for n, size in enumerate(sizes)])
+        self.assertEqual([r["n"] for r in records.sampled_records(path)], [0, 1, 2])
+
+    def test_absurd_records_are_skipped_not_raised(self) -> None:
+        path = self.root / "transcript.jsonl"
+        path.write_text("[" * 100_000 + '\n{"n": 1}\n', encoding="utf-8")
+        self.assertEqual(list(records.sampled_records(path)), [{"n": 1}])
+        for absurd in (10**400, float("inf"), float("nan")):
+            self.assertEqual(records.timestamp(absurd), 0.0)
+
+    def test_claude_lists_the_project_the_transcript_belongs_to(self) -> None:
+        project, below = self.root / "app", self.root / "app" / "docs"
+        folder = "".join(c if c.isascii() and c.isalnum() else "-" for c in str(project))
+        path = self.root / "claude" / "projects" / folder / f"{SESSION_ID}.jsonl"
+        message = {"type": "user", "message": {"content": "Hello"}}
+        write_records(path, [{**message, "cwd": str(project)}, {**message, "cwd": str(below)}])
+        (session,) = self.plugin.current_sessions(self.context)
+        self.assertEqual(session.cwd, str(project))
+
+    def test_the_newest_copy_of_a_session_counts(self) -> None:
+        older = self.claude_transcript()
+        newer = self.root / "claude" / "projects" / "copy" / older.name
+        entry = {"type": "user", "cwd": str(self.root), "message": {"content": "Hello"}}
+        write_records(older, [{**entry, "timestamp": "2026-01-01T00:00:00Z"}])
+        write_records(newer, [{**entry, "timestamp": "2026-02-01T00:00:00Z"}])
+        os.utime(older, (1, 1))  # Read last, so it must not replace the newer one.
+        (session,) = self.plugin.current_sessions(self.context)
+        self.assertEqual(session.updated, records.timestamp("2026-02-01T00:00:00Z"))
 
     def test_claude_title_skips_injected_context_and_slash_commands(self) -> None:
         path = self.root / "claude" / "projects" / "project" / f"{SESSION_ID}.jsonl"
@@ -855,6 +887,38 @@ class ResumeTest(SessionTestCase):
             f"{project}|{self.root}|resume {SESSION_ID}".casefold(),
             done.stderr,
         )
+
+    def test_every_quote_powershell_knows_is_doubled(self) -> None:
+        for quote in "'\u2018\u2019\u201a\u201b":
+            with self.subTest(quote=quote):
+                literal = terminal._powershell_literal(f"a{quote}b")
+                self.assertEqual(literal, f"'a{quote}{quote}b'")
+
+    def test_a_folder_name_with_a_curly_quote_runs_no_code(self) -> None:
+        project = self.root / "a\u2019; echo injected; \u2019b"
+        project.mkdir()
+        self.assertEqual(self.output_of_a_cli_started_in(project), ["started"])
+
+    def test_a_folder_gone_meanwhile_starts_no_cli_elsewhere(self) -> None:
+        self.assertEqual(self.output_of_a_cli_started_in(self.root / "gone"), [])
+
+    def output_of_a_cli_started_in(self, project: Path) -> list[str]:
+        """The lines the resume script really prints, with a stand-in for the CLI."""
+        if not shutil.which("powershell.exe"):
+            self.skipTest("Needs Windows PowerShell.")
+        cli = self.root / "fake cli.cmd"
+        cli.write_text("@echo started\n", encoding="ascii")
+        target = domain.ResumeTarget(domain.Provider.CODEX, SESSION_ID, str(project), self.root)
+        script = terminal.resume_script(target, str(cli))
+        encoded = base64.b64encode(script.encode(terminal.POWERSHELL_ENCODING)).decode("ascii")
+        done = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=SHELL_TIMEOUT_SECONDS,
+        )
+        return done.stdout.split()
 
     def test_missing_cli_or_project_gives_an_actionable_error(self) -> None:
         target = domain.ResumeTarget(domain.Provider.CODEX, SESSION_ID, str(self.root), self.root)

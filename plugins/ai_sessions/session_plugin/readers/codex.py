@@ -81,7 +81,7 @@ def _database_sessions(
             text(row["id"]),
             text(row["title"]),
             plain_path(text(row["cwd"])),
-            timestamp(row["updated_at"]),
+            timestamp(row["updated_at"]) or source.modified,
             home,
         )
 

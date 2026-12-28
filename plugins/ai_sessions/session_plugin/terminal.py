@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,6 +12,8 @@ from pathlib import Path
 from .domain import Provider, ResumeTarget, SessionError
 
 POWERSHELL_ENCODING = "utf-16-le"  # What -EncodedCommand is specified to contain.
+# PowerShell ends a quoted string at typographic quotes as well as at the plain one.
+SINGLE_QUOTES = re.compile("['\u2018\u2019\u201a\u201b]")
 
 
 def resume_session(target: ResumeTarget) -> None:
@@ -29,7 +32,8 @@ def resume_script(target: ResumeTarget, executable: str) -> str:
     """The PowerShell statements that continue the session, with every value quoted."""
     verb = "resume" if target.provider == Provider.CODEX else "--resume"
     statements = [
-        f"Set-Location -LiteralPath {_powershell_literal(target.cwd)}",
+        # Stop: should the folder be gone by now, the CLI must not start in another one.
+        f"Set-Location -ErrorAction Stop -LiteralPath {_powershell_literal(target.cwd)}",
         f"& {_powershell_literal(executable)} {verb} {_powershell_literal(target.id)}",
     ]
     if _needs_home_variable(target):
@@ -63,7 +67,8 @@ def _provider_executable(provider: Provider) -> str:
 
 
 def _powershell_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
+    """`value` as one string, whatever it holds: a folder name must never run as code."""
+    return "'" + SINGLE_QUOTES.sub(r"\g<0>\g<0>", value) + "'"
 
 
 def _open_terminal(shell: str, script: str, cwd: str) -> None:

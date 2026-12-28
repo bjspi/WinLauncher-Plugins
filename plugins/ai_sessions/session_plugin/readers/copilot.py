@@ -127,8 +127,9 @@ def _read_workspace(path: Path, _modified: float, log: logging.Logger) -> Copilo
         if len(content) > SAMPLE_BYTES:
             return CopilotWorkspace()
         values = yaml.safe_load(content)
-    except (ValueError, yaml.YAMLError) as exc:
-        log.info("Could not read Copilot workspace metadata: %s", exc)
+    except (ValueError, RecursionError, yaml.YAMLError) as exc:
+        # Only the kind of error: PyYAML's message quotes the file, and so private names.
+        log.info("Could not read Copilot workspace metadata: %s", type(exc).__name__)
         return CopilotWorkspace()
     if not isinstance(values, dict):
         return CopilotWorkspace()

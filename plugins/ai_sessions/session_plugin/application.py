@@ -182,7 +182,7 @@ class AISessionsPlugin(Plugin):
     def commands(self) -> tuple[PluginCommand, ...]:
         return (
             PluginCommand("Exclude session…", self.exclude_session, forgets_items=True),
-            PluginCommand("Restore session…", restore_session, forgets_items=True),
+            PluginCommand("Restore session…", restore_session),
         )
 
     def exclude_session(self, context: PluginContext) -> str | None:

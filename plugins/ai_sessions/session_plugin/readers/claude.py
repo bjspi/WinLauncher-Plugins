@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections.abc import Iterator
 from functools import partial
@@ -18,6 +19,8 @@ MESSAGE_TYPES = ("user", "assistant")
 NON_INTERACTIVE_ENTRYPOINT_PREFIX = "sdk"
 # What Claude Code stores as user text when someone runs a slash command.
 COMMAND_MARKUP = ("<local-command-", "<command-")
+# Claude Code names a project's transcript folder after its path, with these replaced.
+FOLDER_NAME_REPLACED = re.compile(r"[^A-Za-z0-9]")
 
 
 def claude_sessions(
@@ -43,7 +46,7 @@ def _claude_session(path: Path, modified: float, home: Path) -> Session | None:
     Sidechains and non-interactive runs are not conversations to return to, and a
     transcript without any message has nothing to resume.
     """
-    cwd = ""
+    folders: list[str] = []
     first_prompt = ""
     generated_title = ""
     custom_title = ""
@@ -52,7 +55,8 @@ def _claude_session(path: Path, modified: float, home: Path) -> Session | None:
     for record in sampled_records(path):
         if record.get("isSidechain") or _is_non_interactive(record):
             return None
-        cwd = text(record.get("cwd")) or cwd
+        if cwd := text(record.get("cwd")):
+            folders.append(cwd)
         kind = record.get("type")
         if kind in MESSAGE_TYPES:
             has_message = True
@@ -65,16 +69,29 @@ def _claude_session(path: Path, modified: float, home: Path) -> Session | None:
             generated_title = text(record.get("summary")) or generated_title
         elif kind == "user" and not first_prompt:
             first_prompt = _typed_prompt(record)
-    if not cwd or not has_message:
+    if not folders or not has_message:
         return None
     return Session(
         Provider.CLAUDE,
         path.stem,
         compact_title(custom_title or generated_title or first_prompt),
-        cwd,
+        _project_folder(folders, path.parent.name),
         last_message or modified,
         home,
     )
+
+
+def _project_folder(recorded: list[str], transcript_folder: str) -> str:
+    """The folder the session belongs to, among those its records name.
+
+    Each record names the shell's current folder, which a `cd` moves elsewhere. The
+    project is the one the transcript lies under, else the last one, as for a project
+    folder that was named by hand.
+    """
+    for folder in recorded:
+        if FOLDER_NAME_REPLACED.sub("-", folder).casefold() == transcript_folder.casefold():
+            return folder
+    return recorded[-1]
 
 
 def _is_non_interactive(record: dict[str, object]) -> bool:
