@@ -10,7 +10,7 @@ Search plugins for [WinLauncher](https://github.com/bjspi/WinLauncher): items fr
 programs show up next to your files and apps, and open by a deep link straight into
 their own application.
 
-[![WinLauncher 0.12+](https://img.shields.io/badge/WinLauncher-0.12%2B-0078D6?logo=windows&logoColor=white)](https://github.com/bjspi/WinLauncher)
+[![WinLauncher 0.17+](https://img.shields.io/badge/WinLauncher-0.17%2B-0078D6?logo=windows&logoColor=white)](https://github.com/bjspi/WinLauncher)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![One-click install](https://img.shields.io/badge/Install-one%20click%20in%20Settings-41CD52)](#-install)
 [![Ruff](https://img.shields.io/badge/code%20style-Ruff-D7FF64?logo=ruff&logoColor=black)](https://docs.astral.sh/ruff/)
@@ -101,19 +101,22 @@ your chat list.
 
 ### Setup
 
-1. Install [Telethon](https://pypi.org/project/Telethon/) into the environment
-   that runs WinLauncher: `pip install "telethon>=1.34,<1.45"`, or
-   `pipx inject winlauncher "telethon>=1.34,<1.45"` for a pipx installation.
-   1.45 is reported to fail for accounts that joined a Community.
-2. Create an app at [my.telegram.org](https://my.telegram.org) → *API development
+1. Create an app at [my.telegram.org](https://my.telegram.org) → *API development
    tools*. It shows an `api_id` and an `api_hash`.
-3. Settings → Plugins → Telegram: turn it on, **Save**, then **Sign in…**. Enter the
+2. Settings → Plugins → Telegram: turn it on, **Save**, then **Sign in…**. Enter the
    api_id, the api_hash, your phone number, the code Telegram sends to your app
    and, if you use one, your two-step verification password.
 
+Installing the plugin from WinLauncher's settings also installs
+[Telethon](https://pypi.org/project/Telethon/), which it needs. For a copied plugin
+folder, install it yourself: `pip install "telethon>=1.34,<1.45"`, or
+`pipx inject winlauncher "telethon>=1.34,<1.45"` for a pipx installation. 1.45 is
+reported to fail for accounts that joined a Community.
+
 Telegram shows the session as *WinLauncher* under Settings → Devices.
 **Sign out** ends it on Telegram's side too, and deletes the local session,
-avatars and list; which chats you left out is kept.
+avatars and list; which chats you left out is kept. Without a connection only the
+local part is possible; the message then asks you to end the session under Devices.
 
 > [!WARNING]
 > The session file `%USERPROFILE%\.WinLauncher\plugin-data\telegram\telegram.session`

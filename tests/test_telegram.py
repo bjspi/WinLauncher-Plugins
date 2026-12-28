@@ -19,9 +19,16 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from telethon import errors
-from telethon.tl.types import Channel, ChatPhotoEmpty, User, Username, UserProfilePhoto
+from telethon.tl.types import (
+    Channel,
+    ChatPhoto,
+    ChatPhotoEmpty,
+    User,
+    Username,
+    UserProfilePhoto,
+)
 from telethon.tl.types import Chat as BasicGroup
-from winlauncher.plugins.api import PluginContext, PluginError, PluginItem
+from winlauncher.plugins.api import PluginContext, PluginError, PluginItem, SetupRequired
 from winlauncher.plugins.config import PluginConfig
 from winlauncher.plugins.host import PluginHost
 from winlauncher.plugins.registry import Discovery, discover_plugins
@@ -54,7 +61,7 @@ class DiscoveryTest(unittest.TestCase):
         self.assertEqual(found.problems, [])
         self.assertIn("telegram", [plugin.id for plugin in found.plugins])
         source = found.sources["telegram"]
-        self.assertEqual((source.origin, source.version), ("telegram", "1.2.1"))
+        self.assertEqual((source.origin, source.version), ("telegram", "1.2.2"))
         self.assertEqual(source.folder, PLUGINS / "telegram")
         plugin = next(plugin for plugin in found.plugins if plugin.id == "telegram")
         self.assertEqual((plugin.label, plugin.keyword), ("Telegram", "tg"))
@@ -193,6 +200,19 @@ def person(chat_id: int, name: str) -> User:
     return User(id=chat_id, first_name=name, username=name.lower())
 
 
+def pictured_person(chat_id: int):
+    photo = UserProfilePhoto(photo_id=7, dc_id=1)
+    return dialog(User(id=chat_id, first_name="Anna", username="anna", photo=photo), "Anna")
+
+
+def pictured_channel(chat_id: int):
+    photo = ChatPhoto(photo_id=7, dc_id=1)
+    news = Channel(
+        id=chat_id, title="News", photo=photo, date=None, broadcast=True, username="news"
+    )
+    return dialog(news, "News")
+
+
 class FakeClient:
     """Telethon's client as far as listing uses it: dialogs and full group info."""
 
@@ -200,6 +220,9 @@ class FakeClient:
         self.dialogs, self.sizes = dialogs, sizes or {}
         self.refused, self.flood_after = set(refused), flood_after
         self.asked: list[int] = []
+        self.me: object = SimpleNamespace(id=1)
+        self.logs_out = True
+        self.picture_error: Exception | None = None
 
     async def connect(self):
         return None
@@ -207,8 +230,18 @@ class FakeClient:
     async def disconnect(self):
         return None
 
-    async def is_user_authorized(self):
-        return True
+    async def get_me(self):
+        if isinstance(self.me, Exception):
+            raise self.me
+        return self.me
+
+    async def log_out(self):
+        return self.logs_out
+
+    async def download_profile_photo(self, entity, file, download_big):
+        if self.picture_error:
+            raise self.picture_error
+        return b"picture %d" % entity.id
 
     async def iter_dialogs(self, **_options):
         for item in self.dialogs:
@@ -392,6 +425,120 @@ class CommandTest(unittest.TestCase):
             commands = telegram.TelegramPlugin().commands()
         self.assertEqual([c.label for c in commands], ["Sign in…", "Choose chats…", "Sign out"])
         self.assertTrue(all(c.shown is None for c in commands))
+
+
+class RefreshTest(unittest.TestCase):
+    """What a refresh does when Telegram answers badly, on a fake client."""
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        telegram._write_credentials(self.folder, (1, "hash"))
+        telegram._session_file(self.folder).write_bytes(b"session")
+        self.client = FakeClient([pictured_person(5), pictured_channel(5)])
+        self.enterContext(patch.object(telegram, "_client", return_value=self.client))
+        self.context = PluginContext(self.folder, options(avatars=True, channels=True))
+        self.plugin = telegram.TelegramPlugin()
+
+    def pictures(self) -> list[str]:
+        return sorted(path.name for path in (self.folder / telegram.AVATAR_FOLDER).iterdir())
+
+    def test_a_chat_without_a_name_is_listed_by_its_username(self):
+        self.client.dialogs = [dialog(User(id=5, first_name=" ", username="anna"), " ")]
+        self.assertEqual([item.name for item in self.plugin.refresh(self.context)], ["anna"])
+
+    def test_a_user_and_a_channel_with_one_number_keep_their_own_pictures(self):
+        icons = [Path(item.icon).name for item in self.plugin.refresh(self.context)]
+        self.assertEqual(icons, ["user5_7.jpg", "channel5_7.jpg"])
+        self.assertEqual(self.pictures(), sorted(icons))
+
+    def test_a_failed_picture_costs_neither_the_listing_nor_a_later_download(self):
+        for error in (
+            errors.FloodWaitError(request=None, capture=30),
+            errors.ChannelPrivateError(request=None),
+            OSError("disk"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.client.picture_error = error
+                self.assertEqual(len(self.plugin.refresh(self.context)), 2)
+                self.assertEqual(self.pictures(), [])
+        self.client.picture_error = None
+        self.assertTrue(all(item.icon for item in self.plugin.refresh(self.context)))
+
+    def test_a_picture_an_earlier_refresh_left_unfinished_is_downloaded_again(self):
+        folder = self.folder / telegram.AVATAR_FOLDER
+        folder.mkdir()
+        (folder / "user5_7.jpg").write_bytes(b"")  # As earlier versions could leave it.
+        (folder / "user5_7.part").write_bytes(b"half")
+        self.plugin.refresh(self.context)
+        self.assertEqual((folder / "user5_7.jpg").read_bytes(), b"picture 5")
+
+    def test_only_its_own_pictures_are_cleaned_up(self):
+        folder = self.folder / telegram.AVATAR_FOLDER
+        folder.mkdir()
+        for name in ("user1_1.jpg", "user1_1.part", ".nobackup"):
+            (folder / name).write_bytes(b"x")
+        self.plugin.refresh(self.context)
+        self.assertEqual(self.pictures(), [".nobackup", "channel5_7.jpg", "user5_7.jpg"])
+
+    def test_a_cancelled_refresh_leaves_pictures_and_chooser_alone(self):
+        self.plugin.refresh(self.context)
+        self.client.dialogs = []
+        self.context.cancel.set()
+        self.assertEqual(self.plugin.refresh(self.context), [])
+        self.assertEqual(self.pictures(), ["channel5_7.jpg", "user5_7.jpg"])
+        self.assertEqual(len(telegram._read_listed(self.folder)), 2)
+
+    def test_an_ended_session_brings_the_sign_in_button_back(self):
+        self.client.me = None
+        with self.assertRaisesRegex(SetupRequired, "sign in again"):
+            self.plugin.refresh(self.context)
+        self.assertFalse(telegram.signed_in(self.context))
+
+    def test_a_passing_refusal_keeps_the_session_and_the_listing(self):
+        self.client.me = errors.FloodWaitError(request=None, capture=120)
+        with self.assertRaisesRegex(PluginError, "120 s") as raised:
+            self.plugin.refresh(self.context)
+        self.assertNotIsInstance(raised.exception, SetupRequired)
+        self.assertTrue(telegram.signed_in(self.context))
+
+    def test_a_silent_telegram_ends_the_refresh(self):
+        async def never(**_options):
+            await asyncio.sleep(60)
+            yield
+
+        self.client.iter_dialogs = never
+        with patch.object(telegram, "REFRESH_TIMEOUT_S", 0.01):
+            with self.assertRaisesRegex(PluginError, "not reachable"):
+                self.plugin.refresh(self.context)
+
+
+class SignOutTest(unittest.TestCase):
+    """The local session always goes; the message tells whether Telegram ended it, too."""
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        telegram._write_credentials(self.folder, (1, "hash"))
+        telegram._session_file(self.folder).write_bytes(b"session")
+        self.client = FakeClient([])
+
+    def sign_out(self, **client) -> str:
+        with patch.object(telegram, "_client", **(client or {"return_value": self.client})):
+            message = telegram.TelegramPlugin()._sign_out(PluginContext(self.folder, options()))
+        self.assertFalse(telegram._session_file(self.folder).exists())
+        return message
+
+    def test_a_session_telegram_ended_needs_no_more(self):
+        self.assertNotIn("Devices", self.sign_out())
+
+    def test_a_session_telegram_kept_is_named(self):
+        self.client.logs_out = False
+        self.assertIn("Devices", self.sign_out())
+
+    def test_without_telethon_or_a_connection_the_local_session_still_goes(self):
+        for error in (SetupRequired("Install Telethon"), OSError("offline")):
+            with self.subTest(error=error):
+                telegram._session_file(self.folder).write_bytes(b"session")
+                self.assertIn("Devices", self.sign_out(side_effect=error))
 
 
 class SetupTest(unittest.TestCase):

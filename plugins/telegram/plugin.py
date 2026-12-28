@@ -23,11 +23,12 @@ good. The chooser lists the chats of the last refresh, so it needs no network.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -47,6 +48,9 @@ from winlauncher.plugins.api import (
 SESSION_NAME = "telegram"  # Telethon adds .session; the file grants access to the account.
 CREDENTIALS_FILE = "api.json"
 AVATAR_FOLDER = "avatars"
+AVATAR_SUFFIX = ".jpg"
+AVATAR_PARTIAL_SUFFIX = ".part"  # Renamed once written, so no half picture is shown.
+AVATAR_SUFFIXES = frozenset({AVATAR_SUFFIX, AVATAR_PARTIAL_SUFFIX})
 AVATAR_DOWNLOADS_PER_REFRESH = 40  # The rest follow in later refreshes; spares flood limits.
 LISTED_FILE = "listed-chats.json"  # The chats of the last refresh, for Choose chats….
 EXCLUDED_FILE = "excluded-chats.json"  # Chats the user unticked, by item key.
@@ -54,6 +58,9 @@ MEMBERS_FILE = "member-counts.json"  # Supergroup sizes Telegram's dialog list l
 MEMBER_LOOKUPS_PER_REFRESH = 20  # The rest follow in later refreshes; spares flood limits.
 MEMBER_COUNT_MAX_AGE_S = 24 * 60 * 60  # Groups grow and shrink; ask again after a day.
 CONNECT_TIMEOUT_S = 15
+# For a whole refresh, or it could hold one of WinLauncher's few workers for good. They
+# usually take under a second; the slowest seen so far took 18.
+REFRESH_TIMEOUT_S = 90
 USERNAME_LINK = "tg://resolve?domain="
 START_LINK = "tg://"  # Names no chat: only starts Telegram Desktop.
 PIPES_FOLDER = "//./pipe/"
@@ -92,6 +99,11 @@ class Chat:
     def key(self) -> str:
         """Identifies the chat across refreshes, in items and in the exclusions."""
         return f"{self.kind}:{self.id}"
+
+    @property
+    def shown_name(self) -> str:
+        """The name to list it by; Telegram allows a blank one, WinLauncher does not."""
+        return self.name.strip() or self.username or self.key
 
     @property
     def is_group(self) -> bool:
@@ -171,12 +183,16 @@ def chat_item(chat: Chat, avatar: Path | None) -> PluginItem | None:
         details.append(f"{chat.unread} unread")
     return PluginItem(
         key=chat.key,
-        name=chat.name,
+        name=chat.shown_name,
         target=link,
         subtitle="  ·  ".join(part for part in details if part),
         keywords=(chat.username,) if chat.username else (),
         icon=str(avatar) if avatar else "",
     )
+
+
+class SessionEnded(Exception):
+    """Telegram no longer accepts the stored session, or never fully signed it in."""
 
 
 class TelegramPlugin(Plugin):
@@ -213,7 +229,13 @@ class TelegramPlugin(Plugin):
         credentials = _read_credentials(context.data_dir)
         if credentials is None:
             raise SetupRequired("Sign in to Telegram first.")
-        return _run(self._list(context, credentials))
+        try:
+            return _run(self._list(context, credentials))
+        except SessionEnded as exc:
+            # Worthless now, and while it is there the settings card offers only Sign out.
+            with contextlib.suppress(OSError):
+                _session_file(context.data_dir).unlink()
+            raise SetupRequired("The Telegram sign-in has ended; sign in again.") from exc
 
     def open(self, item: PluginItem, context: PluginContext) -> None:
         if needs_loaded_chats(item.target) and not telegram_desktop_runs():
@@ -246,29 +268,9 @@ class TelegramPlugin(Plugin):
         client = _client(context.data_dir, credentials)
         from telethon import errors
 
-        options = context.options
         try:
-            await asyncio.wait_for(client.connect(), CONNECT_TIMEOUT_S)
-            if not await client.is_user_authorized():
-                raise SetupRequired("The Telegram sign-in has ended; sign in again.")
-            chats = await _recent_chats(client, context)
-            if context.cancel.is_set():
-                return []
-            if options["hide_large_groups"]:
-                counted = await _with_member_counts(client, context, chats)
-                threshold = options["large_group_members"]
-                chats = [
-                    (chat, entity) for chat, entity in counted if not _is_large(chat, threshold)
-                ]
-            # The chooser offers what could be listed, so unticked chats can come back.
-            _write_listed(context.data_dir, [chat for chat, _entity in chats])
-            excluded = read_excluded(context.data_dir)
-            chats = [(chat, entity) for chat, entity in chats if chat.key not in excluded]
-            avatars = (
-                await _avatars(client, context.data_dir / AVATAR_FOLDER, chats, context)
-                if options["avatars"]
-                else {}
-            )
+            async with asyncio.timeout(REFRESH_TIMEOUT_S):
+                chats, avatars = await _listing(client, context)
         except errors.FloodWaitError as exc:
             raise PluginError(
                 f"Telegram asks to wait {exc.seconds} s before listing again."
@@ -279,7 +281,7 @@ class TelegramPlugin(Plugin):
             raise PluginError(f"Telegram is not reachable: {exc or type(exc).__name__}") from exc
         finally:
             await client.disconnect()
-        items = (chat_item(chat, avatars.get(chat.id)) for chat, _entity in chats)
+        items = (chat_item(chat, avatars.get(chat.key)) for chat, _entity in chats)
         return [item for item in items if item is not None]
 
     def _sign_in(self, context: PluginContext) -> str | None:
@@ -295,15 +297,58 @@ class TelegramPlugin(Plugin):
 
     def _sign_out(self, context: PluginContext) -> str | None:
         credentials = _read_credentials(context.data_dir)
-        if credentials is not None and _session_file(context.data_dir).exists():
-            _run(_sign_out(context, credentials))
+        ended = not _session_file(context.data_dir).exists()
+        if credentials is not None and not ended:
+            ended = _run(_sign_out(context, credentials))
         _session_file(context.data_dir).unlink(missing_ok=True)
         # The chats left out stay chosen, like settings; what Telegram told goes.
         for name in (CREDENTIALS_FILE, LISTED_FILE, MEMBERS_FILE):
             (context.data_dir / name).unlink(missing_ok=True)
-        for avatar in (context.data_dir / AVATAR_FOLDER).glob("*.jpg"):
-            avatar.unlink(missing_ok=True)
+        _remove_avatars(context.data_dir / AVATAR_FOLDER, kept=())
+        if not ended:
+            return (
+                "Signed out here, but Telegram did not confirm it. End the session WinLauncher "
+                "in Telegram under Settings → Devices."
+            )
         return "Signed out. WinLauncher no longer lists your Telegram chats."
+
+
+async def _listing(client, context: PluginContext) -> tuple[list, dict[str, Path]]:
+    """The chats to list, each with its Telethon entity, and their pictures by chat key.
+
+    A cancelled refresh, which WinLauncher discards, returns early and leaves the
+    chooser's list and the pictures of the listing still shown as they are.
+    """
+    options = context.options
+    await asyncio.wait_for(client.connect(), CONNECT_TIMEOUT_S)
+    if not await _is_signed_in(client):
+        raise SessionEnded
+    chats = await _recent_chats(client, context)
+    # From here on only extras, which can wait for a later refresh. Telethon would
+    # otherwise sleep through waits of up to a minute without saying so.
+    client.flood_sleep_threshold = 0
+    if options["hide_large_groups"]:
+        counted = await _with_member_counts(client, context, chats)
+        threshold = options["large_group_members"]
+        chats = [(chat, entity) for chat, entity in counted if not _is_large(chat, threshold)]
+    if context.cancel.is_set():
+        return [], {}
+    # The chooser offers what could be listed, so unticked chats can come back.
+    _write_listed(context.data_dir, [chat for chat, _entity in chats])
+    excluded = read_excluded(context.data_dir)
+    chats = [(chat, entity) for chat, entity in chats if chat.key not in excluded]
+    if not options["avatars"]:
+        return chats, {}
+    return chats, await _avatars(client, context.data_dir / AVATAR_FOLDER, chats, context)
+
+
+async def _is_signed_in(client) -> bool:
+    """Whether Telegram accepts the session.
+
+    Not Telethon's is_user_authorized: it also says no when Telegram asks to wait or
+    has a problem of its own, and the chats would be dropped over a passing error.
+    """
+    return await client.get_me() is not None
 
 
 async def _recent_chats(client, context: PluginContext) -> list[tuple[Chat, object]]:
@@ -359,9 +404,7 @@ def _chat(dialog) -> Chat | None:
         kind = "channel" if entity.broadcast else "supergroup"
         members = entity.participants_count if kind == "supergroup" else None
         return Chat(kind, name=dialog.name, username=_username(entity), members=members, **common)
-    if isinstance(entity, BasicGroup):
-        return Chat("group", name=dialog.name, members=entity.participants_count, **common)
-    return None
+    return Chat("group", name=dialog.name, members=entity.participants_count, **common)
 
 
 def _username(entity) -> str:
@@ -498,8 +541,7 @@ def _listed_chat(chat: Chat) -> ListedChat:
         parts.append(f"@{chat.username}")
     if chat.members is not None:
         parts.append(f"{chat.members} members")
-    # Telegram allows a blank name, which a checklist row cannot show.
-    return ListedChat(chat.key, chat.name.strip() or chat.key, "  ·  ".join(parts))
+    return ListedChat(chat.key, chat.shown_name, "  ·  ".join(parts))
 
 
 def _write_listed(folder: Path, chats: Iterable[Chat]) -> None:
@@ -548,29 +590,76 @@ def _write_json(path: Path, value: object) -> None:
         raise PluginError(f"Could not save {path.name}: {exc}") from exc
 
 
-async def _avatars(client, folder: Path, chats, context: PluginContext) -> dict[int, Path]:
-    """Small profile pictures, downloaded once per photo; stale ones are removed."""
+async def _avatars(client, folder: Path, chats, context: PluginContext) -> dict[str, Path]:
+    """Small profile pictures by chat key, downloaded once per photo; stale ones are removed.
+
+    Pictures are a bonus: when Telegram asks to wait or the connection fails, the chats
+    are listed without the missing ones, which follow at a later refresh.
+    """
+    from telethon import errors
+
     folder.mkdir(parents=True, exist_ok=True)
-    avatars, downloads = {}, 0
+    avatars: dict[str, Path] = {}
+    downloads, may_download = 0, True
     for chat, entity in chats:
         if not chat.photo_id or not chat_link(chat):
             continue
-        path = folder / f"{chat.kind}{chat.id}_{chat.photo_id}.jpg"
-        if not path.exists():
-            if downloads >= AVATAR_DOWNLOADS_PER_REFRESH or context.cancel.is_set():
-                continue
-            downloads += 1
+        path = folder / f"{chat.kind}{chat.id}_{chat.photo_id}{AVATAR_SUFFIX}"
+        if not _is_downloaded(path):
             if (
-                await client.download_profile_photo(entity, file=str(path), download_big=False)
-                is None
+                not may_download
+                or downloads >= AVATAR_DOWNLOADS_PER_REFRESH
+                or context.cancel.is_set()
             ):
                 continue
-        avatars[chat.id] = path
-    kept = set(avatars.values())
-    for old in folder.glob("*.jpg"):
-        if old not in kept and not old.name.endswith(".tmp"):
-            old.unlink(missing_ok=True)
+            downloads += 1
+            try:
+                if not await _download_avatar(client, entity, path):
+                    continue
+            except (errors.FloodWaitError, TimeoutError, OSError) as exc:
+                context.log.info("Profile pictures follow at the next refresh: %s", exc)
+                may_download = False
+                continue
+            except errors.RPCError as exc:
+                context.log.info("Telegram refused a profile picture: %s", exc)
+                continue
+        avatars[chat.key] = path
+    if not context.cancel.is_set():
+        _remove_avatars(folder, kept=set(avatars.values()))
     return avatars
+
+
+def _is_downloaded(path: Path) -> bool:
+    """Whether the picture is there; earlier versions could leave an empty file."""
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+async def _download_avatar(client, entity, path: Path) -> bool:
+    """Whether the chat had a picture.
+
+    Received in memory first: given a file, Telethon writes as it receives, and a
+    broken download would leave one that looks complete.
+    """
+    picture = await client.download_profile_photo(entity, file=bytes, download_big=False)
+    if not picture:
+        return False
+    partial = path.with_suffix(AVATAR_PARTIAL_SUFFIX)
+    partial.write_bytes(picture)
+    partial.replace(path)
+    return True
+
+
+def _remove_avatars(folder: Path, kept: Collection[Path]) -> None:
+    """Delete every picture but `kept`; one still being shown goes at a later refresh."""
+    if not folder.is_dir():
+        return
+    for old in folder.iterdir():
+        if old.suffix in AVATAR_SUFFIXES and old not in kept:
+            with contextlib.suppress(OSError):
+                old.unlink()
 
 
 async def _sign_in(context: PluginContext, credentials: tuple[int, str]) -> str | None:
@@ -614,16 +703,23 @@ async def _sign_in(context: PluginContext, credentials: tuple[int, str]) -> str 
     return f"Signed in as {name}. Your chats appear after the next refresh."
 
 
-async def _sign_out(context: PluginContext, credentials: tuple[int, str]) -> None:
-    client = _client(context.data_dir, credentials)
+async def _sign_out(context: PluginContext, credentials: tuple[int, str]) -> bool:
+    """Whether the session has ended on Telegram's side, too.
+
+    Never raises: offline or without Telethon, the local session must still go.
+    """
+    client = None
     try:
-        await asyncio.wait_for(client.connect(), CONNECT_TIMEOUT_S)
-        if await client.is_user_authorized():
-            await client.log_out()  # Ends the session on Telegram's side, too.
+        client = _client(context.data_dir, credentials)
+        async with asyncio.timeout(CONNECT_TIMEOUT_S):
+            await client.connect()
+            return not await _is_signed_in(client) or bool(await client.log_out())
     except Exception as exc:
         context.log.info("Telegram sign-out only removed the local session: %s", exc)
+        return False
     finally:
-        await client.disconnect()
+        if client is not None:
+            await client.disconnect()
 
 
 def _client(folder: Path, credentials: tuple[int, str]):
