@@ -45,7 +45,9 @@ EXTRA_NAMES = {
     "Indien": "India", "Indonesien": "Indonesia", "Irland": "Ireland", "Island": "Iceland",
     "Italien": "Italy", "Kanada": "Canada", "Kenia": "Kenya", "Kolumbien": "Colombia",
     "Kroatien": "Croatia", "Lettland": "Latvia", "Litauen": "Lithuania", "Marokko": "Morocco",
-    "Mexiko": "Mexico", "Neuseeland": "New Zealand", "Niederlande": "Netherlands",
+    "Mexiko": "Mexico", "Neuseeland": "New Zealand",
+    "Niederlande": "The Netherlands", "Netherlands": "The Netherlands",
+    "Holland": "The Netherlands",
     "Norwegen": "Norway", "Österreich": "Austria", "Philippinen": "Philippines",
     "Polen": "Poland", "Rumänien": "Romania", "Russland": "Russia",
     "Saudi-Arabien": "Saudi Arabia", "Schweden": "Sweden", "Schweiz": "Switzerland",
@@ -61,13 +63,17 @@ EXTRA_NAMES = {
     "LA": "Los Angeles", "NYC": "New York City", "NY": "New York City",
     "SF": "San Francisco", "DC": "Washington", "HK": "Hong Kong", "KL": "Kuala Lumpur",
 }  # fmt: skip
-_OFFSET = re.compile(r"(?:utc|gmt)\s*(?P<sign>[+-])\s*(?P<hours>\d{1,2})(?::?(?P<minutes>\d{2}))?")
+_OFFSET = re.compile(
+    r"(?:utc|gmt)\s*(?P<sign>[+-])\s*(?P<hours>\d{1,2})(?::?(?P<minutes>[0-5]\d))?"
+)
+_ARTICLE = re.compile(r"(?:der|die|den|dem|the) ")  # `in der schweiz`, `in the usa`.
 _TIME_WORDS = r"(?:time|zeit|uhrzeit|now|jetzt)"
 _NAME = r"[a-z][a-z0-9 .'+:-]*?[a-z0-9]|[a-z]"
 _PLACE = rf"(?P<place>{_NAME})"
-_TIME_IN = whole(rf"{_TIME_WORDS}\s+(?:in|at|im|in der|auf)?\s*{_PLACE}")
+_TIME_IN = whole(rf"{_TIME_WORDS}\s+(?:(?:in|at|im|auf)\s+)?{_PLACE}")
 _PLACE_TIME = whole(rf"{_PLACE}\s+{_TIME_WORDS}")
-_CLOCK = r"(?P<hour>\d{1,2})(?:[:.](?P<minute>\d{2}))?\s*(?P<suffix>am|pm|uhr|h)?"
+# No letter may follow the suffix: `15:00 hamburg` names a city, not an hour and `amburg`.
+_CLOCK = r"(?P<hour>\d{1,2})(?:[:.](?P<minute>\d{2}))?(?:\s*(?P<suffix>am|pm|uhr|h)(?![a-z]))?"
 _CONVERT = whole(rf"{_CLOCK}\s*(?P<source>{_NAME})?\s+(?:in|to|nach)\s+(?P<target>{_NAME})")
 
 
@@ -95,11 +101,14 @@ class Places:
                 self._index = _index(_rows())
 
     def find(self, name: str) -> Place | None:
-        """The place or time zone called `name`, already folded."""
+        """The place or time zone called `name`, already folded, with or without an article.
+
+        The name as typed comes first, for places such as The Hague.
+        """
         if (zone := _zone(name)) is not None:
             return zone
         self.load()
-        return self._index.get(name)
+        return self._index.get(name) or self._index.get(_ARTICLE.sub("", name, count=1))
 
 
 @dataclass(frozen=True, slots=True)

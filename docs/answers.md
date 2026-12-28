@@ -3,7 +3,7 @@
 Answers typed questions in the row above the results, where WinLauncher shows a
 calculation: units, currencies, dates and the time elsewhere, in German or English.
 <kbd>Enter</kbd> copies the result; the muted text beside it says what was converted,
-from which day a rate is, or where a time applies. Needs WinLauncher 0.17 or newer.
+from which day a rate is, or where a time applies. Needs WinLauncher 0.18.1 or newer.
 
 ```text
 5 km in mi · 100 °F in C · 1,5 GB in MB     3.10686 mi · 37.7778 °C · 1500 MB
@@ -25,7 +25,7 @@ currencies or places are known. `zeit tracking`, `5 km run` or a bare date stay
 ordinary searches. Arithmetic, such as `200 + 10%`, is WinLauncher's own and needs
 no plugin.
 
-Type `?` in WinLauncher (0.18.1 or newer) to see examples of what is switched on;
+Type `?` in WinLauncher to see examples of what is switched on;
 `? zeit` or `? answer` narrows them down, and Enter types the example.
 
 ## Settings
@@ -50,7 +50,7 @@ Settings → Plugins → Answers has one switch per kind, all on: **Units**,
   otherwise `2026-11-28`. One month after 31 January is the last day of February.
 - **Times elsewhere:** `zeit|uhrzeit|time in <place>`, `<place> time`, and
   `<time> [<place>] in|to|nach <place>` with `15:00`, `15 uhr` or `3pm`. Places are
-  about 6,300 cities from 100,000 inhabitants and every country, by any of their
+  about 6,300 cities from 100,000 inhabitants and nearly every country, by any of their
   names without accents (München, Munich; Bangalore, Bengaluru; Indien, USA, LA),
   plus `CET`, `PST`, `IST` and the like and `UTC+5:30`. A real name beats another
   place's alias, a country a city of the same name, a larger city a smaller one.

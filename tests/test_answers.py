@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from datetime import date, datetime
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -125,6 +126,8 @@ class DateTest(unittest.TestCase):
     def test_arithmetic_and_countdowns_answer_in_the_asked_style(self):
         for text, expected in (
             ("heute + 3 wochen", ("28.11.2026", "Saturday, 28 November 2026 · in 21 days")),
+            ("heute + 1 tag", ("08.11.2026", "Sunday, 8 November 2026 · in 1 day")),
+            ("2026-11-03 + 3 tagen", ("06.11.2026", "Friday, 6 November 2026 · 1 day ago")),
             ("today + 1 month", ("2026-12-07", "Monday, 7 December 2026 · in 30 days")),
             ("2027-01-31 + 1 month", ("2027-02-28", "Sunday, 28 February 2027 · in 113 days")),
             ("gestern - 2 tage", ("04.11.2026", "Wednesday, 4 November 2026 · 3 days ago")),
@@ -137,7 +140,15 @@ class DateTest(unittest.TestCase):
                 self.assertEqual(shown(date_answer(text, TODAY)), expected)
 
     def test_dates_alone_and_words_stay_searches(self):
-        for text in ("week", "2026-12-24", "24.12.", "heute", "kw 60", "31.02. + 1 tag"):
+        for text in (
+            "week",
+            "2026-12-24",
+            "24.12.",
+            "heute",
+            "kw 60",
+            "kw 52 9999",
+            "31.02. + 1 tag",
+        ):
             with self.subTest(text=text):
                 self.assertIsNone(date_answer(text, TODAY))
 
@@ -157,6 +168,22 @@ class TimeTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(shown(time_answer(text, NOW, PLACES)), expected)
 
+    def test_prepositions_articles_and_special_letters_leave_the_place_whole(self):
+        for text, place in (
+            ("zeit in der schweiz", "Switzerland"),
+            ("zeit in den usa", "United States"),
+            ("time in the hague", "The Hague"),
+            ("time india", "India"),
+            ("zeit indien", "India"),
+            ("time athens", "Athens"),
+            ("zeit in łódź", "Łódź"),
+            ("15:00 hamburg in tokyo", "15:00 Hamburg"),
+            ("15:00 amsterdam in berlin", "15:00 Amsterdam"),
+            ("15 uhr in der türkei", "Turkey"),
+        ):
+            with self.subTest(text=text):
+                self.assertIn(place, time_answer(text, NOW, PLACES).detail)
+
     def test_a_time_of_day_converted_between_places(self):
         self.assertEqual(
             shown(time_answer("15:00 berlin in new york", NOW, PLACES)),
@@ -167,6 +194,11 @@ class TimeTest(unittest.TestCase):
         )
         self.assertEqual(time_answer("3pm pst to cet", NOW, PLACES).result, "00:00")
         self.assertEqual(time_answer("15 uhr in tokio", NOW, PLACES).result, "23:00")
+
+    def test_every_extra_name_leads_to_a_place(self):
+        for extra in times.EXTRA_NAMES:
+            with self.subTest(name=extra):
+                self.assertIsNotNone(PLACES.find(times.fold(extra)))
 
     def test_unknown_places_and_bare_numbers_stay_searches(self):
         for text in ("zeit in rechnungen", "zeit tracking", "5 in tokyo", "25:00 in tokyo", "time"):
@@ -192,7 +224,7 @@ class PluginTest(unittest.TestCase):
     def test_the_host_loads_the_plugin_as_one_that_answers(self):
         self.assertEqual(FOUND.problems, [])
         self.assertTrue(PLUGIN.answers())
-        self.assertEqual(FOUND.sources["answers"].version, "1.1.0")
+        self.assertEqual(FOUND.sources["answers"].version, "1.1.1")
         self.assertTrue(Path(PLUGIN.icon).is_file())
 
     def test_each_kind_answers_unless_switched_off(self):
@@ -207,6 +239,12 @@ class PluginTest(unittest.TestCase):
                 self.assertIsInstance(self.plugin.answer(text, self.context()), Answer)
                 self.assertIsNone(self.plugin.answer(text, self.context(**{option: False})))
         self.assertIsNone(self.plugin.answer("report", self.context()))
+
+    def test_a_long_pasted_text_is_no_question(self):
+        self.plugin.rates = RATES
+        with patch.object(application, "convert_currency") as convert:
+            self.assertIsNone(self.plugin.answer("12 " + "a in " * 1000, self.context()))
+        convert.assert_not_called()
 
     def test_refresh_lists_nothing_and_fetches_old_rates_only(self):
         fetch = application.fetch_rates
@@ -260,6 +298,12 @@ class PluginTest(unittest.TestCase):
         with self.assertLogs("t", "INFO"):
             self.plugin.refresh(self.context())
         self.assertEqual(self.plugin.answer("100 usd in eur", self.context()).result, "90.91 EUR")
+
+    def test_an_answer_broken_off_keeps_the_rates_and_still_loads_the_places(self):
+        application.fetch_rates.side_effect = IncompleteRead(b"")
+        with self.assertLogs("t", "INFO"), patch.object(self.plugin.places, "load") as load:
+            self.plugin.refresh(self.context())
+        load.assert_called_once()
 
     def test_rates_kept_by_an_earlier_run_answer_before_the_first_refresh(self):
         write_rates(self.folder, RATES)

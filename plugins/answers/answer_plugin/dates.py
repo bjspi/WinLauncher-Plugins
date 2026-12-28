@@ -15,8 +15,8 @@ from datetime import date, timedelta
 from .text import Reply, fold, whole
 
 _GERMAN_WORDS = frozenset(
-    {"heute", "morgen", "gestern", "tage", "tag", "wochen", "woche", "monate", "monat",
-     "jahre", "jahr", "bis", "seit", "kw", "zwischen", "und"}
+    {"heute", "morgen", "gestern", "tag", "tage", "tagen", "woche", "wochen", "monat",
+     "monate", "monaten", "jahr", "jahre", "jahren", "bis", "seit", "kw", "zwischen", "und"}
 )  # fmt: skip
 _DAY_WORDS = {
     "today": 0, "heute": 0, "now": 0, "jetzt": 0,
@@ -95,9 +95,9 @@ def _week(text: str, today: date, style: _Style) -> tuple[str, str] | None:
     number = int(match["week"] or today.isocalendar().week)
     try:
         monday = date.fromisocalendar(year, number, 1)
-    except ValueError:
+        sunday = monday + timedelta(days=6)
+    except (ValueError, OverflowError):
         return None
-    sunday = monday + timedelta(days=6)
     label = "KW" if style.german else "Week"
     return f"{label} {number}", f"{style.short(monday)} – {style.short(sunday)}"
 
@@ -142,4 +142,5 @@ def _distance(today: date, day: date) -> str:
     days = (day - today).days
     if days == 0:
         return "today"
-    return f"in {days} days" if days > 0 else f"{-days} days ago"
+    span = "1 day" if abs(days) == 1 else f"{abs(days)} days"
+    return f"in {span}" if days > 0 else f"{span} ago"

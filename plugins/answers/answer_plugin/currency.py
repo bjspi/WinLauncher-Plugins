@@ -118,7 +118,10 @@ def parse_ecb_rates(xml: bytes) -> ExchangeRates:
 
 
 def fetch_rates() -> ExchangeRates:
-    """Today's rates from the ECB; raises OSError or ValueError. Runs on a worker."""
+    """Today's rates from the ECB. Runs on a worker.
+
+    Raises OSError, HTTPException for an answer that breaks off, or ValueError.
+    """
     request = urllib.request.Request(ECB_RATES_URL, headers={"User-Agent": "WinLauncher"})
     with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_S) as response:  # noqa: S310
         return parse_ecb_rates(response.read(MAX_RATES_BYTES))

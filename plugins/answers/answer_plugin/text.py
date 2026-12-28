@@ -17,6 +17,10 @@ JOIN = r"(?:\s+(?:in|to|into|nach|zu|als|as)\s+|\s*(?:->|=|→)\s*)"
 # Asking marks at the end are no part of the question: `1 km in miles?`.
 _ASKING = " ?!"
 AMOUNT = r"[-+]?(?:\d+(?:[.,]\d+)?|[.,]\d+)"
+# Letters with a stroke or joined ones, which have no accent to drop: Łódź is `lodz`.
+_PLAIN_LETTERS = str.maketrans(
+    {"ß": "ss", "ł": "l", "ø": "o", "đ": "d", "ð": "d", "ı": "i", "æ": "ae", "œ": "oe", "þ": "th"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +61,7 @@ def fold(text: str) -> str:
     """Casefolded, without accents and with single spaces: `München` is `munchen`."""
     decomposed = unicodedata.normalize("NFKD", text.casefold())
     plain = "".join(char for char in decomposed if not unicodedata.combining(char))
-    return " ".join(plain.replace("ß", "ss").split())
+    return " ".join(plain.translate(_PLAIN_LETTERS).split())
 
 
 def whole(pattern: str) -> re.Pattern[str]:

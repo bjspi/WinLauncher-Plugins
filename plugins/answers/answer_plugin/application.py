@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
 
 from winlauncher.plugins.api import (
@@ -39,6 +40,7 @@ UNITS_OPTION = "units"
 CURRENCIES_OPTION = "currencies"
 DATES_OPTION = "dates"
 TIMES_OPTION = "times"
+MAX_QUESTION_LENGTH = 100  # Longer text is pasted, not asked, and costly to match.
 RATES_MAX_AGE_S = 12 * 60 * 60  # The ECB publishes once per working day.
 # What `?` shows for each kind, by option; choosing a row types its example.
 TIPS = {
@@ -112,13 +114,16 @@ class AnswersPlugin(Plugin):
 
     def _reply(self, text: str, context: PluginContext) -> Reply | None:
         """The first kind that understands the whole text: currencies, units, dates, times."""
+        text = question(text)
+        if len(text) > MAX_QUESTION_LENGTH:
+            return None
         options = context.options
         now = self.now()
-        text = question(text)
         if options[CURRENCIES_OPTION]:
-            if self.rates is None:  # Before the first refresh: what an earlier run kept.
-                self.rates = read_rates(context.data_dir)
-            if found := convert_currency(text, self.rates, now.date()):
+            # Before the first refresh: what an earlier run kept. Only a refresh sets
+            # self.rates, or an answer that read the old file could undo a new fetch.
+            rates = self.rates or read_rates(context.data_dir)
+            if found := convert_currency(text, rates, now.date()):
                 return found
         if options[UNITS_OPTION] and (found := convert_units(text)):
             return found
@@ -137,7 +142,7 @@ def _fresh_rates(context: PluginContext) -> ExchangeRates | None:
     try:
         rates = fetch_rates()
         write_rates(context.data_dir, rates)
-    except (OSError, ValueError) as exc:
+    except (OSError, HTTPException, ValueError) as exc:
         context.log.info("Exchange rates not updated, keeping those of %s: %s", _day(kept), exc)
         return kept
     context.log.info("Exchange rates of %s fetched", rates.day)
